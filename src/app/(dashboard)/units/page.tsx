@@ -1,6 +1,5 @@
-import React from "react";
-import { UnitsView } from "@/features/units/units-view";
+import { redirect } from "next/navigation";
 
 export default function UnitsPage() {
-  return <UnitsView />;
+  redirect("/properties");
 }

@@ -125,14 +125,14 @@ export function UnitDetailsHeader() {
       {/* Breadcrumb */}
       <nav aria-label="Breadcrumb" className="flex items-center gap-1.5 text-sm">
         <Link
-          href="/units"
+          href="/properties"
           className="inline-flex items-center gap-1 font-medium text-[#666666] hover:text-[#0B1F3B]"
         >
           <ChevronLeft className="h-4 w-4" aria-hidden="true" />
-          Units &amp; Occupancy
+          Properties
         </Link>
         <span className="text-[#8A8F98]">/</span>
-        <span className="font-semibold text-[#111111]">Unit Details</span>
+        <span className="font-semibold text-[#111111]">Property Details</span>
       </nav>
 
       {/* Unit Summary Header Card matching screenshots */}

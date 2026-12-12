@@ -9,9 +9,9 @@ import {
   ChevronRight,
   Coins,
   Download,
-  Eye,
   FileSpreadsheet,
   FileText,
+  Pencil,
   Search,
 } from "lucide-react";
 import { toast } from "sonner";
@@ -509,10 +509,11 @@ export function LandlordPayoutsView() {
                         <button
                           type="button"
                           onClick={() => openPayoutModal(payout)}
-                          className="inline-flex items-center gap-1 text-xs font-medium text-[#4B5563] hover:text-[#0D203B] cursor-pointer"
+                          title="Edit payment status"
+                          aria-label="Edit payment status"
+                          className="inline-flex h-8 w-8 items-center justify-center rounded-md text-[#1E242E] transition-colors hover:bg-[#F3F4F6] hover:text-[#102541] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#B8955C] cursor-pointer"
                         >
-                          <Eye className="h-4 w-4" aria-hidden="true" />
-                          View
+                          <Pencil className="h-4 w-4" aria-hidden="true" />
                         </button>
                       </td>
                     </tr>

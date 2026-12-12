@@ -1676,4 +1676,63 @@ export const canonicalPropertiesService = {
   resolveLegacySourceSync(canonicalId: string): MigrationManifestEntry[] {
     return resolveLegacySource(sessionStore, canonicalId);
   },
+
+  /**
+   * Lists temporary browser-session keys created alongside auto-coded properties
+   * so the Key Register reflects newly created properties immediately.
+   */
+  listSessionPropertyKeysSync(branchId?: string): Array<{
+    key: CanonicalKeyRecord;
+    propertyCode: string | null;
+    propertyTitle: string | null;
+  }> {
+    return sessionStore.keys
+      .filter((k) => k.provenance === "session_preview")
+      .filter((k) => !branchId || branchId === "all" || k.branchId === branchId)
+      .map((key) => {
+        const prop = key.propertyId
+          ? sessionStore.properties.find((p) => p.id === key.propertyId) ?? null
+          : null;
+        return {
+          key,
+          propertyCode: prop?.code ?? null,
+          propertyTitle: prop?.title ?? null,
+        };
+      });
+  },
+
+  /**
+   * Resolves the canonical property code (e.g. P001, P017) linked to a key record
+   * by matching keyTag or legacyPropertyId against the canonical store.
+   */
+  getPropertyCodeForKeySync(keyTag: string, legacyPropertyId?: string): {
+    propertyCode: string | null;
+    canonicalPropertyId: string | null;
+  } {
+    const normalizedTag = keyTag.trim().toLowerCase();
+    const canonicalKey = sessionStore.keys.find(
+      (k) => k.keyTag.trim().toLowerCase() === normalizedTag
+    );
+    if (canonicalKey?.propertyId) {
+      const prop = sessionStore.properties.find((p) => p.id === canonicalKey.propertyId);
+      if (prop) {
+        return { propertyCode: prop.code, canonicalPropertyId: prop.id };
+      }
+    }
+    if (legacyPropertyId) {
+      const byDirectId = sessionStore.properties.find(
+        (p) => p.id === legacyPropertyId || p.legacyRefs.legacyPropertyId === legacyPropertyId
+      );
+      if (byDirectId) {
+        return { propertyCode: byDirectId.code, canonicalPropertyId: byDirectId.id };
+      }
+      const building = sessionStore.buildingGroups.find(
+        (b) => b.id === legacyPropertyId || b.legacyPropertyId === legacyPropertyId
+      );
+      if (building) {
+        return { propertyCode: building.code, canonicalPropertyId: building.id };
+      }
+    }
+    return { propertyCode: null, canonicalPropertyId: null };
+  },
 };

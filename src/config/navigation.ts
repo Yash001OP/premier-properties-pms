@@ -19,14 +19,6 @@ export const PRIMARY_NAV_ITEMS: NavItem[] = [
     matchPrefixes: ["/properties"],
   },
   {
-    id: "units",
-    label: "Units & Occupancy",
-    shortLabel: "Units",
-    href: "/units",
-    permission: "units:view",
-    matchPrefixes: ["/units"],
-  },
-  {
     id: "tenants",
     label: "Tenants & Councils",
     shortLabel: "Tenants",

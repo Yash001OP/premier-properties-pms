@@ -417,7 +417,7 @@ export function AddLandlordView() {
           <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2.5 text-[#111827]">
               <Landmark className="h-5 w-5 text-[#1E242E]" aria-hidden="true" />
-              <h2 className="text-base font-bold">Bank Details</h2>
+              <h2 className="text-base font-bold">Bank Details (Can be added later)</h2>
             </div>
             <span className="inline-flex items-center gap-1.5 rounded-md bg-[#FEF3C7] px-2.5 py-1 text-xs font-medium text-[#92400E]">
               <Lock className="h-3.5 w-3.5" aria-hidden="true" />

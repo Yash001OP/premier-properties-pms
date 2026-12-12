@@ -104,11 +104,11 @@ function UnitRouteGateContent({ unitId, children }: UnitRouteGateProps) {
     return (
       <div className="space-y-4">
         <Link
-          href="/units"
+          href="/properties"
           className="inline-flex items-center gap-1 text-sm font-medium text-[#6B7280] hover:text-[#102541]"
         >
           <ChevronLeft className="h-4 w-4" aria-hidden="true" />
-          Back to Units &amp; Occupancy
+          Back to Properties
         </Link>
         <ErrorState
           title="Unit or property not found"
@@ -131,11 +131,11 @@ function UnitRouteGateContent({ unitId, children }: UnitRouteGateProps) {
     return (
       <div className="space-y-4">
         <Link
-          href="/units"
+          href="/properties"
           className="inline-flex items-center gap-1 text-sm font-medium text-[#6B7280] hover:text-[#102541]"
         >
           <ChevronLeft className="h-4 w-4" aria-hidden="true" />
-          Back to Units &amp; Occupancy
+          Back to Properties
         </Link>
         <Card className="mx-auto max-w-2xl border-[#FDE68A] bg-white p-6 shadow-xs">
           <div className="flex items-start gap-3">
@@ -149,7 +149,7 @@ function UnitRouteGateContent({ unitId, children }: UnitRouteGateProps) {
               <p className="text-sm text-[#5C5346]">{resolution.reason}</p>
               <p className="text-xs text-[#6B7280]">
                 To avoid opening an unrelated property, this reference is not automatically
-                redirected. Open the parent building overview or return to Units &amp; Occupancy
+                redirected. Open the parent building overview or return to Properties
                 to select the exact rentable property record.
               </p>
               <div className="flex flex-wrap items-center gap-2 pt-2">
@@ -162,7 +162,7 @@ function UnitRouteGateContent({ unitId, children }: UnitRouteGateProps) {
                   </Button>
                 )}
                 <Button asChild variant="outline" size="sm">
-                  <Link href="/units">Return to Units &amp; Occupancy</Link>
+                  <Link href="/properties">Return to Properties</Link>
                 </Button>
               </div>
             </div>

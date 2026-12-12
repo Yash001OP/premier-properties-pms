@@ -827,7 +827,7 @@ function PropertyPortfolioContent() {
       />
 
       {/* Branch Scope Selector / Indicator */}
-      <BranchScopeBar label="Branch Visibility" />
+      <BranchScopeBar label="Branch Visibility" variant="dropdown" />
 
       {/* Provisional migration & review banner (non-intrusive, transparent) */}
       {!loading && reviewSummary.needsReviewInView > 0 && (
@@ -1177,19 +1177,24 @@ function PropertyPortfolioContent() {
 
           <form onSubmit={handleAddProperty} className="space-y-5">
             {/* Auto-generated Code & Linked Key preview */}
-            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#E5E0D8] bg-[#FAF8F4] px-3.5 py-2.5 text-xs">
-              <div className="flex items-center gap-2">
-                <span className="font-medium text-[#6B7280]">Auto Property Code:</span>
-                <span className="rounded bg-[#102541] px-2 py-0.5 font-mono font-semibold text-white">
-                  {nextCodePreview.code}
-                </span>
+            <div className="space-y-1.5 rounded-lg border border-[#E5E0D8] bg-[#FAF8F4] px-3.5 py-2.5 text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <span className="font-medium text-[#6B7280]">Auto Property Code:</span>
+                  <span className="rounded bg-[#102541] px-2 py-0.5 font-mono font-semibold text-white">
+                    {nextCodePreview.code}
+                  </span>
+                </div>
+                <div className="flex items-center gap-1.5 text-[#252B35]">
+                  <KeyRound className="h-3.5 w-3.5 text-[#B8955C]" aria-hidden="true" />
+                  <span>
+                    Linked Key: <strong className="font-mono">{nextCodePreview.linkedKeyTag}</strong>
+                  </span>
+                </div>
               </div>
-              <div className="flex items-center gap-1.5 text-[#252B35]">
-                <KeyRound className="h-3.5 w-3.5 text-[#B8955C]" aria-hidden="true" />
-                <span>
-                  Linked Key: <strong className="font-mono">{nextCodePreview.linkedKeyTag}</strong>
-                </span>
-              </div>
+              <p className="text-[11px] text-[#6B7280]">
+                Generated automatically and linked to the Keys register (data model pending final confirmation with Swanand).
+              </p>
             </div>
 
             {addError && (

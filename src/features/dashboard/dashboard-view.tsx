@@ -215,7 +215,7 @@ export function DashboardView() {
                   </Link>
 
                   <Link
-                    href="/units"
+                    href="/properties"
                     className="group flex flex-col items-center justify-center rounded-xl bg-[#EFF1F3] px-4 py-7 text-center transition-colors hover:bg-[#E5E8EC]"
                   >
                     <span className="text-2xl font-bold tracking-tight text-[#111827] sm:text-[26px]">
