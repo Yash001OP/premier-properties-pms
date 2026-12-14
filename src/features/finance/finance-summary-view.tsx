@@ -34,6 +34,16 @@ import {
 } from "@/features/finance/components/finance-shared";
 import { useFinanceStore } from "@/features/finance/context/finance-store-context";
 import {
+  CreateInvoiceButton,
+  CreateInvoiceDialog,
+} from "@/features/finance/components/create-invoice-dialog";
+import {
+  formatInvoiceDateUk,
+  formatInvoiceGbp,
+  getInvoiceBranchBrand,
+} from "@/features/finance/lib/invoice-branding";
+import { downloadBrandedInvoicePdf } from "@/features/finance/lib/invoice-pdf-generator";
+import {
   DATE_RANGE_PRESET_BOUNDS,
   FINANCE_BRANCHES,
   FINANCE_PROPERTIES,
@@ -92,7 +102,9 @@ const MONTH_KEYS = [
 ];
 
 export function FinanceSummaryView() {
-  const { rentRecords, payoutRecords, expenseRecords } = useFinanceStore();
+  const { rentRecords, payoutRecords, expenseRecords, createdInvoices } =
+    useFinanceStore();
+  const [createInvoiceOpen, setCreateInvoiceOpen] = useState(false);
 
   // Filter draft & applied states
   const [datePresetDraft, setDatePresetDraft] =
@@ -427,6 +439,7 @@ export function FinanceSummaryView() {
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <CreateInvoiceButton onClick={() => setCreateInvoiceOpen(true)} />
           <Button
             type="button"
             variant="outline"
@@ -811,6 +824,124 @@ export function FinanceSummaryView() {
           </table>
         </div>
       </section>
+
+      {/* Created Invoices Management Section */}
+      <section
+        aria-labelledby="created-invoices-heading"
+        className="overflow-hidden rounded-xl border border-[#E5E0D8] bg-white shadow-xs"
+      >
+        <div className="flex flex-col gap-3 border-b border-[#E5E0D8] px-5 py-4 sm:flex-row sm:items-center sm:justify-between">
+          <div>
+            <h2
+              id="created-invoices-heading"
+              className="text-base font-bold text-[#102541]"
+            >
+              Created Invoices ({createdInvoices.length})
+            </h2>
+            <p className="mt-0.5 text-xs text-[#666666]">
+              Branch-branded invoices generated from Finance. Download PDF copies at any time.
+            </p>
+          </div>
+          <CreateInvoiceButton onClick={() => setCreateInvoiceOpen(true)} />
+        </div>
+
+        {createdInvoices.length === 0 ? (
+          <div className="flex flex-col items-center justify-center px-6 py-10 text-center">
+            <div className="flex h-11 w-11 items-center justify-center rounded-xl bg-[#FAF8F4] text-[#B8955C]">
+              <FileText className="h-5 w-5" aria-hidden="true" />
+            </div>
+            <p className="mt-3 text-sm font-semibold text-[#102541]">
+              No invoices created yet
+            </p>
+            <p className="mt-1 max-w-md text-xs text-[#666666]">
+              Click <strong>+ Create Invoice</strong> to generate a branch-branded PDF invoice for
+              Premier Properties Stratford, Premier Properties Woodford, or Aymont Property.
+            </p>
+          </div>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full min-w-[820px] border-collapse text-left text-sm">
+              <thead>
+                <tr className="border-b border-[#E5E0D8] bg-[#F8F6F1] text-xs font-semibold text-[#222222]">
+                  <th className="px-4 py-3 whitespace-nowrap">Reference</th>
+                  <th className="px-4 py-3">Property</th>
+                  <th className="px-4 py-3">Recipient</th>
+                  <th className="px-4 py-3 whitespace-nowrap">Invoice Date</th>
+                  <th className="px-4 py-3 whitespace-nowrap">Due Date</th>
+                  <th className="px-4 py-3 text-right whitespace-nowrap">Total (GBP)</th>
+                  <th className="px-4 py-3 text-right whitespace-nowrap">Actions</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[#EEF0F4]">
+                {createdInvoices.map((inv) => {
+                  const brand = getInvoiceBranchBrand(inv.branchId, inv.branchDisplayName);
+                  return (
+                    <tr key={inv.id} className="transition-colors hover:bg-[#FAF8F4]">
+                      <td className="px-4 py-3.5 whitespace-nowrap">
+                        <div className="font-mono text-xs font-bold text-[#102541]">
+                          {inv.reference}
+                        </div>
+                        {inv.persistenceMode === "session_preview" && (
+                          <span className="mt-0.5 inline-block rounded bg-[#FAF8F4] px-1.5 py-0.5 text-[10px] font-medium text-[#8A7148]">
+                            Session preview
+                          </span>
+                        )}
+                      </td>
+                      <td className="px-4 py-3.5">
+                        <div className="font-medium text-[#222222]">
+                          {inv.propertyCode ? `${inv.propertyCode} — ` : ""}
+                          {inv.propertyAddress}
+                        </div>
+                        <span
+                          className="mt-1 inline-flex items-center rounded-full px-2 py-0.5 text-[10px] font-semibold text-white"
+                          style={{ backgroundColor: brand.primaryHex }}
+                        >
+                          {brand.displayName}
+                        </span>
+                      </td>
+                      <td className="px-4 py-3.5">
+                        <div className="font-medium text-[#222222]">{inv.recipientName}</div>
+                        <div className="max-w-[220px] truncate text-xs text-[#666666]">
+                          {inv.recipientAddress}
+                        </div>
+                      </td>
+                      <td className="px-4 py-3.5 whitespace-nowrap text-[#222222]">
+                        {formatInvoiceDateUk(inv.invoiceDate)}
+                      </td>
+                      <td className="px-4 py-3.5 whitespace-nowrap text-[#222222]">
+                        {formatInvoiceDateUk(inv.dueDate)}
+                      </td>
+                      <td className="px-4 py-3.5 text-right font-bold text-[#102541] whitespace-nowrap tabular-nums">
+                        {formatInvoiceGbp(inv.totalPrice)}
+                      </td>
+                      <td className="px-4 py-3.5 text-right whitespace-nowrap">
+                        <Button
+                          type="button"
+                          variant="outline"
+                          size="sm"
+                          onClick={() => {
+                            const filename = downloadBrandedInvoicePdf(inv);
+                            toast.success(`Downloaded ${filename}`);
+                          }}
+                          className="h-8 border-[#DCD6CC] bg-white px-3 text-xs font-semibold text-[#102541] hover:border-[#B8955C] hover:bg-[#FAF8F4]"
+                        >
+                          <Download className="h-3.5 w-3.5 text-[#B8955C]" aria-hidden="true" />
+                          Download PDF
+                        </Button>
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
+
+      <CreateInvoiceDialog
+        open={createInvoiceOpen}
+        onOpenChange={setCreateInvoiceOpen}
+      />
     </div>
   );
 }

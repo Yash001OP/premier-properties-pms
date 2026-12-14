@@ -56,9 +56,17 @@ export function TenantLeaseView({ tenantId }: { tenantId: string }) {
   if (!tenant) return null;
 
   const openAgreementPreview = () => {
+    if (!tenant.placement.agreementDocument) {
+      toast.info("No Tenancy Agreement uploaded yet.");
+      return;
+    }
+    if (tenant.placement.agreementDocumentUrl) {
+      window.open(tenant.placement.agreementDocumentUrl, "_blank", "noopener,noreferrer");
+      return;
+    }
     setPreviewDoc({
       name: tenant.placement.agreementDocument,
-      category: "Lease Agreement",
+      category: "Tenancy Agreement",
       fileSize: "1.8 MB",
       subtitle: `Lease ${tenant.placement.leaseId}`,
       metadata: [
@@ -79,6 +87,22 @@ export function TenantLeaseView({ tenantId }: { tenantId: string }) {
   };
 
   const handleDownloadLease = () => {
+    if (!tenant.placement.agreementDocument) {
+      toast.info("No Tenancy Agreement uploaded yet.");
+      return;
+    }
+    if (tenant.placement.agreementDocumentUrl) {
+      const link = document.createElement("a");
+      link.href = tenant.placement.agreementDocumentUrl;
+      link.download = tenant.placement.agreementDocument;
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      toast.success(`Downloaded ${tenant.placement.agreementDocument}`);
+      return;
+    }
     triggerMockPdfDownload(
       tenant.placement.agreementDocument,
       `Lease Agreement — ${tenant.profile.fullName}`,

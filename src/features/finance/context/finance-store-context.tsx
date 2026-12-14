@@ -1,6 +1,16 @@
 "use client";
 
-import React, { createContext, useCallback, useContext, useState } from "react";
+import React, { createContext, useCallback, useContext, useRef, useState } from "react";
+import { apiRequest, IS_MOCK_MODE } from "@/lib/api-client";
+import {
+  SAVED_INVOICE_BANK_ACCOUNTS,
+  getInvoiceBranchBrand,
+  resolveInvoiceBranchId,
+  type CreatedInvoiceRecord,
+  type InvoiceBankDetails,
+  type InvoiceBranchId,
+  type SavedBankAccountOption,
+} from "@/features/finance/lib/invoice-branding";
 import {
   FINANCE_PROPERTIES,
   INITIAL_EXPENSE_RECORDS,
@@ -52,11 +62,35 @@ export interface UpsertExpensePayload {
   attachmentSize?: string;
 }
 
+export interface CreateInvoicePayload {
+  invoiceDate: string;
+  dueDate: string;
+  propertyId: string;
+  propertyCode: string;
+  propertyAddress: string;
+  branchId: string;
+  branchName?: string | null;
+  reference: string;
+  recipientName: string;
+  recipientAddress: string;
+  description: string;
+  quantity: number;
+  unitPrice: number;
+  bankDetails: InvoiceBankDetails;
+  saveCustomBankForSession?: boolean;
+}
+
 interface FinanceStoreContextValue {
   rentRecords: RentIncomeRecord[];
   payoutRecords: LandlordPayoutRecord[];
   expenseRecords: ExpenseRecord[];
+  createdInvoices: CreatedInvoiceRecord[];
+  savedBankAccounts: SavedBankAccountOption[];
   isDuplicatePaymentReference: (ref: string, ignoreRecordId?: string) => boolean;
+  isDuplicateInvoiceReference: (ref: string) => boolean;
+  createInvoice: (
+    payload: CreateInvoicePayload
+  ) => Promise<{ ok: boolean; invoice?: CreatedInvoiceRecord; error?: string }>;
   recordRentPayment: (
     rentId: string,
     payload: RecordRentPaymentPayload
@@ -106,6 +140,148 @@ export function FinanceStoreProvider({
   );
   const [expenseRecords, setExpenseRecords] = useState<ExpenseRecord[]>(
     INITIAL_EXPENSE_RECORDS
+  );
+  const [createdInvoices, setCreatedInvoices] = useState<CreatedInvoiceRecord[]>([]);
+  const [savedBankAccounts, setSavedBankAccounts] = useState<SavedBankAccountOption[]>(
+    SAVED_INVOICE_BANK_ACCOUNTS
+  );
+  const isSubmittingInvoiceRef = useRef(false);
+
+  const isDuplicateInvoiceReference = useCallback(
+    (ref: string): boolean => {
+      const normalized = ref.trim().toLowerCase();
+      if (!normalized) return false;
+      const inCreated = createdInvoices.some(
+        (inv) => inv.reference.trim().toLowerCase() === normalized
+      );
+      const inRent = rentRecords.some(
+        (r) => r.invoiceNumber.trim().toLowerCase() === normalized
+      );
+      return inCreated || inRent;
+    },
+    [createdInvoices, rentRecords]
+  );
+
+  const createInvoice = useCallback(
+    async (
+      payload: CreateInvoicePayload
+    ): Promise<{ ok: boolean; invoice?: CreatedInvoiceRecord; error?: string }> => {
+      if (isSubmittingInvoiceRef.current) {
+        return { ok: false, error: "An invoice save is already in progress." };
+      }
+
+      const reference = payload.reference.trim();
+      if (!reference) {
+        return { ok: false, error: "Invoice reference is required." };
+      }
+      if (isDuplicateInvoiceReference(reference)) {
+        return {
+          ok: false,
+          error: `An invoice with reference "${reference}" already exists. Use a unique reference.`,
+        };
+      }
+      if (!Number.isFinite(payload.quantity) || payload.quantity <= 0) {
+        return { ok: false, error: "Quantity must be greater than 0." };
+      }
+      if (!Number.isFinite(payload.unitPrice) || payload.unitPrice <= 0) {
+        return { ok: false, error: "Unit price must be greater than £0.00." };
+      }
+
+      isSubmittingInvoiceRef.current = true;
+      try {
+        const resolvedBranchId: InvoiceBranchId = resolveInvoiceBranchId(
+          payload.branchId,
+          payload.branchName
+        );
+        const brand = getInvoiceBranchBrand(resolvedBranchId);
+        const totalPrice = roundCurrency(payload.quantity * payload.unitPrice);
+
+        let persistenceMode: CreatedInvoiceRecord["persistenceMode"] = "session_preview";
+        let backendInvoiceNumber: string | undefined;
+        let persistedId = `inv-created-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+
+        if (!IS_MOCK_MODE) {
+          try {
+            const apiResponse = await apiRequest<{ id: string; invoiceNumber?: string }>(
+              "/invoices",
+              {
+                method: "POST",
+                body: {
+                  propertyId: payload.propertyId,
+                  invoiceType: "FEE",
+                  payerType: "Tenant",
+                  payerName: payload.recipientName.trim(),
+                  dueDate: payload.dueDate,
+                  paymentMethod: "Bank Transfer",
+                  items: [
+                    {
+                      description: payload.description.trim(),
+                      quantity: payload.quantity,
+                      unitPrice: payload.unitPrice,
+                      taxRate: 0,
+                    },
+                  ],
+                },
+              }
+            );
+            persistenceMode = "api";
+            persistedId = apiResponse.id ?? persistedId;
+            backendInvoiceNumber = apiResponse.invoiceNumber;
+          } catch (err) {
+            const message =
+              err instanceof Error
+                ? err.message
+                : "Backend invoice API rejected the request.";
+            return { ok: false, error: message };
+          }
+        }
+
+        const created: CreatedInvoiceRecord = {
+          id: persistedId,
+          reference,
+          invoiceDate: payload.invoiceDate,
+          dueDate: payload.dueDate,
+          propertyId: payload.propertyId,
+          propertyCode: payload.propertyCode,
+          propertyAddress: payload.propertyAddress,
+          branchId: resolvedBranchId,
+          branchDisplayName: brand.displayName,
+          recipientName: payload.recipientName.trim(),
+          recipientAddress: payload.recipientAddress.trim(),
+          description: payload.description.trim(),
+          quantity: payload.quantity,
+          unitPrice: roundCurrency(payload.unitPrice),
+          totalPrice,
+          bankDetails: payload.bankDetails,
+          createdAt: new Date().toISOString(),
+          persistenceMode,
+          backendInvoiceNumber,
+        };
+
+        setCreatedInvoices((prev) => [created, ...prev]);
+
+        if (
+          payload.bankDetails.source === "custom" &&
+          payload.saveCustomBankForSession
+        ) {
+          const newSaved: SavedBankAccountOption = {
+            id: `bank-custom-${Date.now()}`,
+            branchId: resolvedBranchId,
+            label: `${payload.bankDetails.accountName} (${payload.bankDetails.bankName})`,
+            accountName: payload.bankDetails.accountName,
+            bankName: payload.bankDetails.bankName,
+            sortCode: payload.bankDetails.sortCode,
+            accountNumber: payload.bankDetails.accountNumber,
+          };
+          setSavedBankAccounts((prev) => [newSaved, ...prev]);
+        }
+
+        return { ok: true, invoice: created };
+      } finally {
+        isSubmittingInvoiceRef.current = false;
+      }
+    },
+    [isDuplicateInvoiceReference]
   );
 
   const isDuplicatePaymentReference = useCallback(
@@ -445,7 +621,11 @@ export function FinanceStoreProvider({
         rentRecords,
         payoutRecords,
         expenseRecords,
+        createdInvoices,
+        savedBankAccounts,
         isDuplicatePaymentReference,
+        isDuplicateInvoiceReference,
+        createInvoice,
         recordRentPayment,
         recordPayoutPayment,
         addExpense,

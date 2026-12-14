@@ -200,7 +200,7 @@ export function AttachInvoiceView({ jobId }: { jobId: string }) {
                 {job.issueTitle}
               </p>
               <p className="text-sm text-[#6B7280]">
-                {job.propertyName}, {job.unitName}
+                {job.unitName ? `${job.propertyName}, ${job.unitName}` : job.propertyName}
               </p>
             </div>
           </div>

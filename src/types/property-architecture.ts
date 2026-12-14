@@ -348,10 +348,24 @@ export interface CanonicalExpenseRecord extends ScopedRecordReference {
   description: string;
 }
 
+export type PropertyDocumentSlot =
+  | "EPC"
+  | "EICR"
+  | "Gas Safety Certificate"
+  | "Property Licence";
+
+export const PROPERTY_DOCUMENT_SLOTS: readonly PropertyDocumentSlot[] = [
+  "EPC",
+  "EICR",
+  "Gas Safety Certificate",
+  "Property Licence",
+] as const;
+
 export interface CanonicalDocumentRecord extends ScopedRecordReference {
   id: string;
   name: string;
   category: DocumentFile["category"] | "Tenancy" | "Property" | "Maintenance" | "Compliance";
+  documentSlot?: PropertyDocumentSlot | null;
   entityType: DocumentFile["entityType"];
   entityReference: string;
   branchId: string;
@@ -360,6 +374,7 @@ export interface CanonicalDocumentRecord extends ScopedRecordReference {
   expiryDate?: string | null;
   fileSize: string;
   fileType: DocumentFile["fileType"];
+  previewUrl?: string | null;
 }
 
 export interface DerivedPropertyMetrics {

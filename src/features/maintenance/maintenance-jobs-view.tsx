@@ -765,7 +765,7 @@ export function MaintenanceJobsView() {
                         <td className="px-4 py-3.5 align-top text-[#252B35]">
                           <p className="font-medium leading-snug">{job.propertyName}</p>
                           <p className="mt-0.5 text-xs text-[#64748B]">
-                            {job.unitName} · {job.branch}
+                            {job.unitName ? `${job.unitName} · ${job.branch}` : job.branch}
                           </p>
                         </td>
 

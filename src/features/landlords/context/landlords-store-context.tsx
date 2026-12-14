@@ -1,9 +1,11 @@
 "use client";
 
 import React, { createContext, useCallback, useContext, useState } from "react";
+import { API_BASE_URL, IS_MOCK_MODE } from "@/lib/api-client";
 import {
   INITIAL_LANDLORDS_DATA,
   inferBranchFromAddress,
+  inferLandlordVerificationSlot,
   maskAccountNumber,
   maskSortCode,
   type LandlordBranch,
@@ -12,7 +14,58 @@ import {
   type LandlordEntityType,
   type LandlordRecord,
   type LandlordRecordStatus,
+  type LandlordVerificationDocSlot,
 } from "@/features/landlords/data/landlords-module-data";
+
+export interface VerificationDocInput {
+  slot: LandlordVerificationDocSlot;
+  name: string;
+  fileSize: string;
+  previewUrl?: string | null;
+  file?: File;
+  linkedTenancyId?: string | null;
+  notes?: string;
+}
+
+async function uploadLandlordFileToBackend(
+  file: File,
+  meta: {
+    name: string;
+    category: string;
+    landlordId: string;
+    entityReference: string;
+  }
+): Promise<{ id?: string; webViewUrl?: string | null } | null> {
+  if (IS_MOCK_MODE) return null;
+  const form = new FormData();
+  form.append("file", file);
+  form.append("name", meta.name);
+  form.append("category", meta.category);
+  form.append("entityType", "Landlord");
+  form.append("ownerId", meta.landlordId);
+  form.append("entityReference", meta.entityReference);
+
+  const response = await fetch(`${API_BASE_URL}/files`, {
+    method: "POST",
+    credentials: "include",
+    body: form,
+  });
+  if (!response.ok) return null;
+  const json = (await response.json()) as {
+    data?: { id?: string; webViewUrl?: string | null };
+    id?: string;
+    webViewUrl?: string | null;
+  };
+  return json.data ?? json;
+}
+
+async function deleteLandlordFileFromBackend(documentId: string): Promise<void> {
+  if (IS_MOCK_MODE) return;
+  await fetch(`${API_BASE_URL}/files/${encodeURIComponent(documentId)}`, {
+    method: "DELETE",
+    credentials: "include",
+  }).catch(() => {});
+}
 
 export interface CreateLandlordPayload {
   landlordType: LandlordEntityType;
@@ -29,6 +82,7 @@ export interface CreateLandlordPayload {
   bankName: string;
   sortCode: string;
   accountNumber: string;
+  verificationDocuments?: VerificationDocInput[];
 }
 
 export interface UpdateLandlordPayload {
@@ -51,8 +105,12 @@ export interface UpdateLandlordPayload {
 export interface UploadLandlordDocumentPayload {
   name: string;
   category: LandlordDocumentCategory;
+  verificationSlot?: LandlordVerificationDocSlot;
   fileSize: string;
   notes?: string;
+  previewUrl?: string | null;
+  linkedTenancyId?: string | null;
+  file?: File;
 }
 
 interface LandlordsStoreContextValue {
@@ -65,6 +123,11 @@ interface LandlordsStoreContextValue {
     landlordId: string,
     payload: UploadLandlordDocumentPayload
   ) => void;
+  upsertVerificationDocument: (
+    landlordId: string,
+    payload: VerificationDocInput
+  ) => void;
+  removeLandlordDocument: (landlordId: string, documentId: string) => void;
 }
 
 const LandlordsStoreContext = createContext<LandlordsStoreContextValue | null>(null);
@@ -112,6 +175,34 @@ export function LandlordsStoreProvider({ children }: { children: React.ReactNode
       const id = code.toLowerCase();
       const branch = inferBranchFromAddress(payload.townCity, payload.postcode);
 
+      const today = todayUkLabel();
+      const initialVerificationDocs: LandlordDocumentRecord[] = (
+        payload.verificationDocuments ?? []
+      ).map((doc, idx) => {
+        const docId = `${id}-ver-${idx + 1}`;
+        if (!IS_MOCK_MODE && doc.file) {
+          void uploadLandlordFileToBackend(doc.file, {
+            name: doc.name,
+            category: doc.slot,
+            landlordId: id,
+            entityReference: `${code} — ${payload.fullName.trim()}`,
+          });
+        }
+        return {
+          id: docId,
+          name: doc.name,
+          category: doc.slot,
+          verificationSlot: doc.slot,
+          uploadedDate: today,
+          uploadedBy: "Current User",
+          access: "Confidential",
+          fileSize: doc.fileSize,
+          previewUrl: doc.previewUrl ?? null,
+          linkedTenancyId: doc.linkedTenancyId ?? null,
+          notes: doc.notes?.trim() || undefined,
+        };
+      });
+
       const newRecord: LandlordRecord = {
         id,
         landlordCode: code,
@@ -140,7 +231,7 @@ export function LandlordsStoreProvider({ children }: { children: React.ReactNode
         },
         linkedProperties: [],
         guaranteedRentAgreement: null,
-        documents: [],
+        documents: initialVerificationDocs,
       };
 
       setLandlords((prev) => [newRecord, ...prev]);
@@ -201,14 +292,17 @@ export function LandlordsStoreProvider({ children }: { children: React.ReactNode
         prev.map((item) => {
           if (item.id !== landlordId) return item;
           const nextDoc: LandlordDocumentRecord = {
-            id: `${item.id}-doc-${item.documents.length + 1}`,
+            id: `${item.id}-doc-${Date.now()}-${item.documents.length + 1}`,
             name: payload.name,
             category: payload.category,
+            verificationSlot: payload.verificationSlot,
             uploadedDate: today,
-            uploadedBy: "John Doe",
+            uploadedBy: "Current User",
             access: "Confidential",
             fileSize: payload.fileSize,
             notes: payload.notes?.trim() || undefined,
+            previewUrl: payload.previewUrl ?? null,
+            linkedTenancyId: payload.linkedTenancyId ?? null,
           };
           return {
             ...item,
@@ -220,6 +314,68 @@ export function LandlordsStoreProvider({ children }: { children: React.ReactNode
     []
   );
 
+  const upsertVerificationDocument = useCallback(
+    (landlordId: string, payload: VerificationDocInput) => {
+      const today = todayUkLabel();
+      if (!IS_MOCK_MODE && payload.file) {
+        void uploadLandlordFileToBackend(payload.file, {
+          name: payload.name,
+          category: payload.slot,
+          landlordId,
+          entityReference: landlordId,
+        });
+      }
+      setLandlords((prev) =>
+        prev.map((item) => {
+          if (item.id !== landlordId) return item;
+          const remainingDocs = item.documents.filter((doc) => {
+            const existingSlot = inferLandlordVerificationSlot(doc);
+            if (existingSlot === payload.slot) {
+              if (!IS_MOCK_MODE) {
+                void deleteLandlordFileFromBackend(doc.id);
+              }
+              return false;
+            }
+            return true;
+          });
+          const nextDoc: LandlordDocumentRecord = {
+            id: `${item.id}-ver-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+            name: payload.name,
+            category: payload.slot,
+            verificationSlot: payload.slot,
+            uploadedDate: today,
+            uploadedBy: "Current User",
+            access: "Confidential",
+            fileSize: payload.fileSize,
+            previewUrl: payload.previewUrl ?? null,
+            linkedTenancyId: payload.linkedTenancyId ?? null,
+            notes: payload.notes?.trim() || undefined,
+          };
+          return {
+            ...item,
+            documents: [nextDoc, ...remainingDocs],
+          };
+        })
+      );
+    },
+    []
+  );
+
+  const removeLandlordDocument = useCallback((landlordId: string, documentId: string) => {
+    if (!IS_MOCK_MODE) {
+      void deleteLandlordFileFromBackend(documentId);
+    }
+    setLandlords((prev) =>
+      prev.map((item) => {
+        if (item.id !== landlordId) return item;
+        return {
+          ...item,
+          documents: item.documents.filter((d) => d.id !== documentId),
+        };
+      })
+    );
+  }, []);
+
   return (
     <LandlordsStoreContext.Provider
       value={{
@@ -229,6 +385,8 @@ export function LandlordsStoreProvider({ children }: { children: React.ReactNode
         updateLandlord,
         setLandlordStatus,
         uploadLandlordDocument,
+        upsertVerificationDocument,
+        removeLandlordDocument,
       }}
     >
       {children}

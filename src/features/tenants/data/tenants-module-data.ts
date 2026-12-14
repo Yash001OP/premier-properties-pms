@@ -4,6 +4,7 @@ export type TenantRentFrequency = "Monthly" | "Weekly" | "Quarterly";
 export type RightToRentStatus = "Verified" | "Pending" | "Expired" | "Not Required";
 export type ESignatureStatus = "Signed" | "Sent / Pending" | "Not Sent";
 export type TenantDocumentCategory =
+  | "Tenancy Agreement"
   | "ID & Supporting"
   | "Tenancy"
   | "Right to Rent"
@@ -43,12 +44,15 @@ export interface TenantPlacement {
   rightToRent: RightToRentStatus;
   leaseId: string;
   agreementDocument: string;
+  agreementDocumentUrl?: string | null;
   eSignatureStatus: ESignatureStatus;
   signedOn: string;
   councilAuthority?: string;
   councilCaseRef?: string;
   housingOfficerName?: string;
   housingOfficerPhone?: string;
+  linkedLandlordId?: string;
+  linkedLandlordName?: string;
   noticeDate?: string;
   moveOutDate?: string;
   noticeReason?: string;
@@ -58,10 +62,28 @@ export interface TenantDocumentRecord {
   id: string;
   name: string;
   category: TenantDocumentCategory;
+  isTenancyAgreement?: boolean;
   uploadedDate: string;
   uploadedBy: string;
   access: "Confidential" | "Internal" | "Shared";
   fileSize?: string;
+  previewUrl?: string | null;
+}
+
+export function findTenancyAgreementDocument(
+  tenant: Pick<TenantRecord, "documents" | "placement">
+): TenantDocumentRecord | undefined {
+  const byFlag = tenant.documents.find(
+    (d) => d.isTenancyAgreement || d.category === "Tenancy Agreement"
+  );
+  if (byFlag) return byFlag;
+  if (tenant.placement.agreementDocument) {
+    const byName = tenant.documents.find(
+      (d) => d.name === tenant.placement.agreementDocument
+    );
+    if (byName) return byName;
+  }
+  return tenant.documents.find((d) => d.category === "Tenancy");
 }
 
 export interface TenancyHistoryRecord {

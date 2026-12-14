@@ -1,9 +1,11 @@
 "use client";
 
 import React, { createContext, useCallback, useContext, useState } from "react";
+import { API_BASE_URL, IS_MOCK_MODE } from "@/lib/api-client";
 import {
   INITIAL_TENANTS_DATA,
   PROPERTY_UNIT_CATALOG,
+  findTenancyAgreementDocument,
   formatGbpAmount,
   formatUkDateLabel,
   type RightToRentStatus,
@@ -14,6 +16,54 @@ import {
   type TenantRecordStatus,
   type TenantRentFrequency,
 } from "@/features/tenants/data/tenants-module-data";
+
+export interface TenancyAgreementUploadInput {
+  name: string;
+  fileSize: string;
+  previewUrl?: string | null;
+  file?: File;
+}
+
+async function uploadTenancyAgreementToBackend(
+  file: File,
+  meta: {
+    name: string;
+    tenantId: string;
+    propertyId: string;
+    entityReference: string;
+  }
+): Promise<{ id?: string; webViewUrl?: string | null } | null> {
+  if (IS_MOCK_MODE) return null;
+  const form = new FormData();
+  form.append("file", file);
+  form.append("name", meta.name);
+  form.append("category", "Lease Agreement");
+  form.append("entityType", "Tenant");
+  form.append("ownerId", meta.tenantId);
+  form.append("propertyId", meta.propertyId);
+  form.append("entityReference", meta.entityReference);
+
+  const response = await fetch(`${API_BASE_URL}/files`, {
+    method: "POST",
+    credentials: "include",
+    body: form,
+  });
+  if (!response.ok) return null;
+  const json = (await response.json()) as {
+    data?: { id?: string; webViewUrl?: string | null };
+    id?: string;
+    webViewUrl?: string | null;
+  };
+  return json.data ?? json;
+}
+
+async function deleteTenancyAgreementFromBackend(documentId: string): Promise<void> {
+  if (IS_MOCK_MODE) return;
+  await fetch(`${API_BASE_URL}/files/${encodeURIComponent(documentId)}`, {
+    method: "DELETE",
+    credentials: "include",
+  }).catch(() => {});
+}
 
 export interface CreateTenantPayload {
   title: string;
@@ -40,6 +90,9 @@ export interface CreateTenantPayload {
   councilCaseRef?: string;
   housingOfficerName?: string;
   housingOfficerPhone?: string;
+  linkedLandlordId?: string;
+  linkedLandlordName?: string;
+  tenancyAgreement?: TenancyAgreementUploadInput;
   uploadedDocuments?: {
     name: string;
     category: TenantDocumentCategory;
@@ -89,6 +142,8 @@ interface TenantsStoreContextValue {
   recordNotice: (tenantId: string, payload: RecordNoticePayload) => void;
   archiveTenant: (tenantId: string) => void;
   uploadTenantDocument: (tenantId: string, payload: UploadTenantDocumentPayload) => void;
+  upsertTenancyAgreement: (tenantId: string, payload: TenancyAgreementUploadInput) => void;
+  removeTenancyAgreement: (tenantId: string) => void;
 }
 
 const TenantsStoreContext = createContext<TenantsStoreContextValue | null>(null);
@@ -142,7 +197,7 @@ export function TenantsStoreProvider({ children }: { children: React.ReactNode }
       const fullName = `${payload.firstName.trim()} ${payload.lastName.trim()}`;
       const moveInLabel = formatUkDateLabel(payload.moveInDate);
       const leaseEndLabel = formatUkDateLabel(payload.leaseEndDate);
-      const agreementDoc = `Tenancy_Agreement_${code}.pdf`;
+      const agreementDoc = payload.tenancyAgreement?.name ?? "";
 
       const initialDocs: TenantDocumentRecord[] = (payload.uploadedDocuments ?? []).map(
         (doc, idx) => ({
@@ -150,21 +205,31 @@ export function TenantsStoreProvider({ children }: { children: React.ReactNode }
           name: doc.name,
           category: doc.category,
           uploadedDate: today,
-          uploadedBy: "John Doe",
+          uploadedBy: "Current User",
           access: "Confidential",
           fileSize: doc.fileSize,
         })
       );
 
-      if (!initialDocs.some((d) => d.category === "Tenancy")) {
-        initialDocs.push({
-          id: `${id}-doc-lease`,
-          name: agreementDoc,
-          category: "Tenancy",
+      if (payload.tenancyAgreement) {
+        if (!IS_MOCK_MODE && payload.tenancyAgreement.file) {
+          void uploadTenancyAgreementToBackend(payload.tenancyAgreement.file, {
+            name: payload.tenancyAgreement.name,
+            tenantId: id,
+            propertyId: property.propertyId,
+            entityReference: `${code} — ${fullName}`,
+          });
+        }
+        initialDocs.unshift({
+          id: `${id}-doc-agreement`,
+          name: payload.tenancyAgreement.name,
+          category: "Tenancy Agreement",
+          isTenancyAgreement: true,
           uploadedDate: today,
-          uploadedBy: "John Doe",
+          uploadedBy: "Current User",
           access: "Confidential",
-          fileSize: "1.4 MB",
+          fileSize: payload.tenancyAgreement.fileSize,
+          previewUrl: payload.tenancyAgreement.previewUrl ?? null,
         });
       }
 
@@ -206,12 +271,15 @@ export function TenantsStoreProvider({ children }: { children: React.ReactNode }
           rightToRent: payload.rightToRent,
           leaseId,
           agreementDocument: agreementDoc,
+          agreementDocumentUrl: payload.tenancyAgreement?.previewUrl ?? null,
           eSignatureStatus: "Not Sent",
           signedOn: "Pending signature",
           councilAuthority: payload.councilAuthority,
           councilCaseRef: payload.councilCaseRef,
           housingOfficerName: payload.housingOfficerName,
           housingOfficerPhone: payload.housingOfficerPhone,
+          linkedLandlordId: payload.linkedLandlordId,
+          linkedLandlordName: payload.linkedLandlordName,
         },
         documents: initialDocs,
         tenancyHistory: [
@@ -464,6 +532,76 @@ export function TenantsStoreProvider({ children }: { children: React.ReactNode }
     []
   );
 
+  const upsertTenancyAgreement = useCallback(
+    (tenantId: string, payload: TenancyAgreementUploadInput) => {
+      const today = todayUkLabel();
+      setTenants((prev) =>
+        prev.map((tenant) => {
+          if (tenant.id !== tenantId) return tenant;
+          const existing = findTenancyAgreementDocument(tenant);
+          if (!IS_MOCK_MODE && payload.file) {
+            void uploadTenancyAgreementToBackend(payload.file, {
+              name: payload.name,
+              tenantId: tenant.id,
+              propertyId: tenant.placement.propertyId,
+              entityReference: `${tenant.tenantCode} — ${tenant.profile.fullName}`,
+            });
+            if (existing) {
+              void deleteTenancyAgreementFromBackend(existing.id);
+            }
+          }
+          const remainingDocs = tenant.documents.filter((d) =>
+            existing ? d.id !== existing.id : !d.isTenancyAgreement
+          );
+          const nextAgreementDoc: TenantDocumentRecord = {
+            id: `${tenant.id}-doc-agreement-${Date.now()}`,
+            name: payload.name,
+            category: "Tenancy Agreement",
+            isTenancyAgreement: true,
+            uploadedDate: today,
+            uploadedBy: "Current User",
+            access: "Confidential",
+            fileSize: payload.fileSize,
+            previewUrl: payload.previewUrl ?? null,
+          };
+          return {
+            ...tenant,
+            placement: {
+              ...tenant.placement,
+              agreementDocument: payload.name,
+              agreementDocumentUrl: payload.previewUrl ?? null,
+            },
+            documents: [nextAgreementDoc, ...remainingDocs],
+          };
+        })
+      );
+    },
+    []
+  );
+
+  const removeTenancyAgreement = useCallback((tenantId: string) => {
+    setTenants((prev) =>
+      prev.map((tenant) => {
+        if (tenant.id !== tenantId) return tenant;
+        const existing = findTenancyAgreementDocument(tenant);
+        if (existing && !IS_MOCK_MODE) {
+          void deleteTenancyAgreementFromBackend(existing.id);
+        }
+        return {
+          ...tenant,
+          placement: {
+            ...tenant.placement,
+            agreementDocument: "",
+            agreementDocumentUrl: null,
+          },
+          documents: existing
+            ? tenant.documents.filter((d) => d.id !== existing.id)
+            : tenant.documents,
+        };
+      })
+    );
+  }, []);
+
   return (
     <TenantsStoreContext.Provider
       value={{
@@ -476,6 +614,8 @@ export function TenantsStoreProvider({ children }: { children: React.ReactNode }
         recordNotice,
         archiveTenant,
         uploadTenantDocument,
+        upsertTenancyAgreement,
+        removeTenancyAgreement,
       }}
     >
       {children}

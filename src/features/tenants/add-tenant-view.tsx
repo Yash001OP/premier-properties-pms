@@ -21,6 +21,23 @@ import {
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { useTenantsStore } from "@/features/tenants/context/tenants-store-context";
+import { useLandlordsStore } from "@/features/landlords/context/landlords-store-context";
+import {
+  VerificationDocumentsSection,
+  type VerificationDocumentsDraftMap,
+} from "@/features/landlords/components/verification-documents-section";
+import {
+  PRIVATE_TENANCY_VERIFICATION_SLOTS,
+  findLandlordForProperty,
+  inferLandlordVerificationSlot,
+  type LandlordDocumentRecord,
+  type LandlordVerificationDocSlot,
+} from "@/features/landlords/data/landlords-module-data";
+import { triggerMockPdfDownload } from "@/features/properties/shared/download-helper";
+import {
+  TenancyAgreementUpload,
+  type StagedTenancyAgreementFile,
+} from "@/features/tenants/components/tenancy-agreement-upload";
 import {
   COUNCIL_AUTHORITIES,
   PROPERTY_UNIT_CATALOG,
@@ -106,11 +123,17 @@ function formatBytes(bytes: number): string {
 export function AddTenantView() {
   const router = useRouter();
   const { addTenant } = useTenantsStore();
+  const { landlords, upsertVerificationDocument } = useLandlordsStore();
 
   const [idDocs, setIdDocs] = useState<StagedUploadFile[]>([]);
-  const [tenancyDocs, setTenancyDocs] = useState<StagedUploadFile[]>([]);
+  const [tenancyAgreement, setTenancyAgreement] =
+    useState<StagedTenancyAgreementFile | null>(null);
+  const [selectedLandlordId, setSelectedLandlordId] = useState<string>(
+    () => landlords[0]?.id ?? ""
+  );
+  const [privateCheckDrafts, setPrivateCheckDrafts] =
+    useState<VerificationDocumentsDraftMap>({});
   const [uploadErrorId, setUploadErrorId] = useState<string | null>(null);
-  const [uploadErrorTenancy, setUploadErrorTenancy] = useState<string | null>(null);
   const uploadSeqRef = useRef(0);
 
   const {
@@ -162,7 +185,35 @@ export function AddTenantView() {
   const handlePropertyChange = (nextPropertyId: string) => {
     setValue("propertyId", nextPropertyId, { shouldValidate: true });
     setValue("unitName", "", { shouldValidate: false });
+    const prop = PROPERTY_UNIT_CATALOG.find((p) => p.propertyId === nextPropertyId);
+    const matchedLandlord = findLandlordForProperty(
+      landlords,
+      nextPropertyId,
+      prop?.propertyName
+    );
+    if (matchedLandlord) {
+      setSelectedLandlordId(matchedLandlord.id);
+    }
   };
+
+  const linkedLandlord = useMemo(
+    () => landlords.find((l) => l.id === selectedLandlordId) ?? landlords[0],
+    [landlords, selectedLandlordId]
+  );
+
+  const existingLandlordChecks = useMemo<
+    Partial<Record<LandlordVerificationDocSlot, LandlordDocumentRecord>>
+  >(() => {
+    const map: Partial<Record<LandlordVerificationDocSlot, LandlordDocumentRecord>> = {};
+    if (!linkedLandlord) return map;
+    for (const doc of linkedLandlord.documents) {
+      const slot = inferLandlordVerificationSlot(doc);
+      if (slot && (slot === "PEP Search" || slot === "Sanctions Search") && !map[slot]) {
+        map[slot] = doc;
+      }
+    }
+    return map;
+  }, [linkedLandlord]);
 
   const handleTenantTypeSwitch = (nextType: TenantBookingType) => {
     setValue("tenantType", nextType, { shouldValidate: true });
@@ -217,45 +268,38 @@ export function AddTenantView() {
     toast.info("Tenancy details cleared");
   };
 
-  const stageFiles = (
-    files: FileList | null,
-    target: "id" | "tenancy"
-  ) => {
+  const stageIdFiles = (files: FileList | null) => {
     if (!files || files.length === 0) return;
-    const setErr = target === "id" ? setUploadErrorId : setUploadErrorTenancy;
-    const setList = target === "id" ? setIdDocs : setTenancyDocs;
-    const category: TenantDocumentCategory =
-      target === "id" ? "ID & Supporting" : "Tenancy";
-    setErr(null);
+    setUploadErrorId(null);
 
     const accepted: StagedUploadFile[] = [];
     for (const file of Array.from(files)) {
       const lower = file.name.toLowerCase();
       const hasValidExt = ACCEPTED_EXTENSIONS.some((ext) => lower.endsWith(ext));
       if (!hasValidExt) {
-        setErr(`Unsupported file type "${file.name}". Please upload PDF, JPG, or PNG.`);
+        setUploadErrorId(`Unsupported file type "${file.name}". Please upload PDF, JPG, or PNG.`);
         continue;
       }
       if (file.size > MAX_UPLOAD_BYTES) {
-        setErr(`"${file.name}" exceeds the 10 MB maximum file size.`);
+        setUploadErrorId(`"${file.name}" exceeds the 10 MB maximum file size.`);
         continue;
       }
       uploadSeqRef.current += 1;
       accepted.push({
-        id: `staged-${target}-${uploadSeqRef.current}`,
+        id: `staged-id-${uploadSeqRef.current}`,
         name: file.name,
         fileSize: formatBytes(file.size),
-        category,
+        category: "ID & Supporting",
         progress: 35,
       });
     }
 
     if (accepted.length === 0) return;
-    setList((prev) => [...prev, ...accepted]);
+    setIdDocs((prev) => [...prev, ...accepted]);
 
     // Simulate clean upload progress completion
     window.setTimeout(() => {
-      setList((prev) =>
+      setIdDocs((prev) =>
         prev.map((item) =>
           accepted.some((a) => a.id === item.id) ? { ...item, progress: 100 } : item
         )
@@ -264,6 +308,7 @@ export function AddTenantView() {
   };
 
   const onSubmit = (values: AddTenantFormValues) => {
+    const isPrivate = values.tenantType === "Private";
     const created = addTenant({
       title: values.title,
       firstName: values.firstName,
@@ -289,15 +334,42 @@ export function AddTenantView() {
       councilCaseRef: values.councilCaseRef,
       housingOfficerName: values.housingOfficerName,
       housingOfficerPhone: values.housingOfficerPhone,
-      uploadedDocuments: [...idDocs, ...tenancyDocs].map((d) => ({
+      linkedLandlordId: isPrivate ? linkedLandlord?.id : undefined,
+      linkedLandlordName: isPrivate ? linkedLandlord?.profile.fullName : undefined,
+      tenancyAgreement: tenancyAgreement
+        ? {
+            name: tenancyAgreement.file.name,
+            fileSize: tenancyAgreement.fileSize,
+            previewUrl: tenancyAgreement.previewUrl,
+            file: tenancyAgreement.file,
+          }
+        : undefined,
+      uploadedDocuments: idDocs.map((d) => ({
         name: d.name,
         category: d.category,
         fileSize: d.fileSize,
       })),
     });
 
+    if (isPrivate && linkedLandlord) {
+      for (const slot of PRIVATE_TENANCY_VERIFICATION_SLOTS) {
+        const staged = privateCheckDrafts[slot];
+        if (staged) {
+          upsertVerificationDocument(linkedLandlord.id, {
+            slot,
+            name: staged.file.name,
+            fileSize: staged.fileSize,
+            previewUrl: staged.previewUrl,
+            file: staged.file,
+            linkedTenancyId: created.id,
+            notes: `Uploaded during Private Tenancy creation (${created.tenantCode})`,
+          });
+        }
+      }
+    }
+
     toast.success(
-      `Tenant ${created.profile.fullName} (${created.tenantCode}) created (Mock preview)`
+      `Tenant ${created.profile.fullName} (${created.tenantCode}) created`
     );
     router.push(`/tenants/${created.id}`);
   };
@@ -956,6 +1028,74 @@ export function AddTenantView() {
           )}
         </section>
 
+        {/* Card 3B: Private Tenancy PEP & Sanctions Verification (linked to Landlord) */}
+        {tenantType === "Private" && (
+          <VerificationDocumentsSection
+            title="Private Tenancy Verification Checks (PEP & Sanctions)"
+            subtitle="PEP Search and Sanctions Search are linked directly to the selected landlord and this private tenancy without duplicating documents."
+            slots={PRIVATE_TENANCY_VERIFICATION_SLOTS}
+            mode="add"
+            stagedFiles={privateCheckDrafts}
+            existingBySlot={existingLandlordChecks}
+            canRemove={false}
+            onSelectFile={(slot, staged) =>
+              setPrivateCheckDrafts((prev) => ({ ...prev, [slot]: staged }))
+            }
+            onClearStagedFile={(slot) =>
+              setPrivateCheckDrafts((prev) => {
+                const next = { ...prev };
+                delete next[slot];
+                return next;
+              })
+            }
+            onViewExisting={(doc) => {
+              if (doc.previewUrl) {
+                window.open(doc.previewUrl, "_blank", "noopener,noreferrer");
+              } else {
+                toast.info(`${doc.name} is on file for ${linkedLandlord?.profile.fullName ?? "Landlord"}`);
+              }
+            }}
+            onDownloadExisting={(doc) => {
+              if (doc.previewUrl) {
+                const link = document.createElement("a");
+                link.href = doc.previewUrl;
+                link.download = doc.name;
+                document.body.appendChild(link);
+                link.click();
+                document.body.removeChild(link);
+                return;
+              }
+              triggerMockPdfDownload(doc.name, doc.name, [
+                `Landlord: ${linkedLandlord?.profile.fullName ?? "Landlord"}`,
+                `Category: ${doc.category}`,
+                `Uploaded: ${doc.uploadedDate}`,
+              ]);
+            }}
+            headerExtra={
+              <div className="flex flex-col gap-2 rounded-lg border border-[#E5E0D8] bg-[#FAF8F4] px-3.5 py-2.5 sm:flex-row sm:items-center sm:justify-between">
+                <label
+                  htmlFor="private-linked-landlord"
+                  className="text-xs font-semibold text-[#102541]"
+                >
+                  Linked Landlord Record
+                </label>
+                <select
+                  id="private-linked-landlord"
+                  value={linkedLandlord?.id ?? ""}
+                  onChange={(e) => setSelectedLandlordId(e.target.value)}
+                  className="h-9 rounded-lg border border-[#DCD6CC] bg-white px-3 text-xs font-medium text-[#1E242E] sm:min-w-[260px] focus:border-[#102541] focus:outline-none"
+                >
+                  {landlords.map((l) => (
+                    <option key={l.id} value={l.id}>
+                      {l.profile.fullName} ({l.landlordCode})
+                    </option>
+                  ))}
+                </select>
+              </div>
+            }
+          />
+        )}
+
         {/* Card 4: Documents */}
         <section className="rounded-xl border border-[#E5E0D8] bg-white p-5 shadow-xs">
           <div className="mb-4 flex items-center gap-2 text-[#1E242E]">
@@ -969,20 +1109,17 @@ export function AddTenantView() {
               inputId="upload-id-docs"
               files={idDocs}
               error={uploadErrorId}
-              onFilesSelected={(files) => stageFiles(files, "id")}
+              onFilesSelected={stageIdFiles}
               onRemove={(id) => setIdDocs((prev) => prev.filter((f) => f.id !== id))}
             />
 
             <div className="lg:pl-6">
-              <DocumentDropZone
-                title="Tenancy Documents"
-                inputId="upload-tenancy-docs"
-                files={tenancyDocs}
-                error={uploadErrorTenancy}
-                onFilesSelected={(files) => stageFiles(files, "tenancy")}
-                onRemove={(id) =>
-                  setTenancyDocs((prev) => prev.filter((f) => f.id !== id))
-                }
+              <TenancyAgreementUpload
+                mode="add"
+                inputId="upload-tenancy-agreement"
+                stagedFile={tenancyAgreement}
+                onSelectFile={setTenancyAgreement}
+                onClearStagedFile={() => setTenancyAgreement(null)}
               />
             </div>
           </div>

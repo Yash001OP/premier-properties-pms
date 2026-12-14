@@ -7,11 +7,9 @@ import {
   AlertTriangle,
   Building2,
   Eye,
-  FileText,
   KeyRound,
   Plus,
   RotateCcw,
-  Trash2,
 } from "lucide-react";
 import { toast } from "sonner";
 import { PageHeader } from "@/components/layout/page-header";
@@ -20,7 +18,10 @@ import { StatusBadge } from "@/components/shared/status-badge";
 import { PermissionGate } from "@/components/shared/permission-gate";
 import { RoleGuard } from "@/components/shared/role-guard";
 import { BranchScopeBar } from "@/components/shared/branch-scope-bar";
-import { FileUpload } from "@/components/forms/file-upload";
+import {
+  PropertyDocumentsSection,
+  type PropertyDocumentsDraftMap,
+} from "@/features/properties/components/property-documents-section";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -49,12 +50,15 @@ import type { InitialDocumentAttachmentInput } from "@/services/api/canonical-pr
 import type {
   BuildingGroup,
   DerivedPropertyMetrics,
-  DocumentFile,
   Landlord,
   PropertyCategory,
   PropertyPortfolioTabStatus,
   RentableProperty,
 } from "@/types/entities";
+import {
+  PROPERTY_DOCUMENT_SLOTS,
+  type PropertyDocumentSlot,
+} from "@/types/property-architecture";
 import { cn } from "@/lib/utils";
 import { getBranchDisplayName } from "@/lib/branch-display";
 
@@ -128,12 +132,50 @@ const INITIAL_ADD_FORM: AddPropertyFormState = {
   note: "",
 };
 
-function inferFileType(fileName: string): DocumentFile["fileType"] {
-  const lower = fileName.toLowerCase();
-  if (lower.endsWith(".docx")) return "DOCX";
-  if (lower.endsWith(".xlsx")) return "XLSX";
-  if (lower.endsWith(".jpg") || lower.endsWith(".jpeg") || lower.endsWith(".png")) return "JPG";
-  return "PDF";
+function isRedundantUnitLabel(label?: string | null): boolean {
+  if (!label) return false;
+  return /^unit\s+[a-z0-9-]+$/i.test(label.trim());
+}
+
+/**
+ * Formats the display label and clean street address for the Properties table:
+ * - Removes visible "Unit 1", "Unit 2", etc. labels from the property display.
+ * - Preserves HMO room identification (e.g. "Room 1") where applicable.
+ * - Never mutates underlying property records.
+ */
+function formatPropertyDirectoryDisplay(property: RentableProperty): {
+  roomBadge: string | null;
+  addressLabel: string;
+} {
+  const rawLabel = property.address.unitLabel?.trim() || null;
+  const redundantUnit = isRedundantUnitLabel(rawLabel);
+
+  const roomBadge =
+    rawLabel && !redundantUnit
+      ? rawLabel
+      : property.propertyCategory === "HMO Room" && rawLabel
+        ? rawLabel
+        : null;
+
+  const fullAddress = [
+    property.address.addressLine1,
+    property.address.city,
+    property.address.postcode,
+  ]
+    .filter((part) => Boolean(part && part.trim()))
+    .join(", ");
+
+  if (redundantUnit || roomBadge) {
+    return {
+      roomBadge,
+      addressLabel: fullAddress || property.title.replace(/^unit\s+[a-z0-9-]+\s*[,-]\s*/i, ""),
+    };
+  }
+
+  return {
+    roomBadge: null,
+    addressLabel: property.title.replace(/^unit\s+[a-z0-9-]+\s*[,-]\s*/i, ""),
+  };
 }
 
 function getReviewBadgeInfo(row: PropertyDirectoryRow): {
@@ -227,10 +269,7 @@ function PropertyPortfolioContent() {
   const [addForm, setAddForm] = useState<AddPropertyFormState>(INITIAL_ADD_FORM);
   const [addError, setAddError] = useState<string | null>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
-  const [pendingFile, setPendingFile] = useState<File | null>(null);
-  const [pendingDocCategory, setPendingDocCategory] =
-    useState<DocumentFile["category"]>("Compliance Certificate");
-  const [attachedDocs, setAttachedDocs] = useState<InitialDocumentAttachmentInput[]>([]);
+  const [stagedSlotDocs, setStagedSlotDocs] = useState<PropertyDocumentsDraftMap>({});
 
   const loadData = () => {
     setError(null);
@@ -360,16 +399,19 @@ function PropertyPortfolioContent() {
     }));
   };
 
-  const handleAttachPendingFile = () => {
-    if (!canWriteProperties || !pendingFile) return;
-    const item: InitialDocumentAttachmentInput = {
-      name: pendingFile.name,
-      category: pendingDocCategory,
-      fileSize: `${Math.max(1, Math.round(pendingFile.size / 1024))} KB`,
-      fileType: inferFileType(pendingFile.name),
-    };
-    setAttachedDocs((prev) => [...prev, item]);
-    setPendingFile(null);
+  const handleSelectSlotDoc = (
+    slot: PropertyDocumentSlot,
+    staged: NonNullable<PropertyDocumentsDraftMap[PropertyDocumentSlot]>
+  ) => {
+    setStagedSlotDocs((prev) => ({ ...prev, [slot]: staged }));
+  };
+
+  const handleClearSlotDoc = (slot: PropertyDocumentSlot) => {
+    setStagedSlotDocs((prev) => {
+      const next = { ...prev };
+      delete next[slot];
+      return next;
+    });
   };
 
   const effectiveAddBranchId = useMemo(() => {
@@ -426,14 +468,18 @@ function PropertyPortfolioContent() {
       return;
     }
 
-    // Include any currently selected file even if user didn't click "+ Add to list"
-    const docsToAttach: InitialDocumentAttachmentInput[] = [...attachedDocs];
-    if (pendingFile) {
+    const docsToAttach: InitialDocumentAttachmentInput[] = [];
+    for (const slot of PROPERTY_DOCUMENT_SLOTS) {
+      const staged = stagedSlotDocs[slot];
+      if (!staged) continue;
       docsToAttach.push({
-        name: pendingFile.name,
-        category: pendingDocCategory,
-        fileSize: `${Math.max(1, Math.round(pendingFile.size / 1024))} KB`,
-        fileType: inferFileType(pendingFile.name),
+        name: staged.file.name,
+        category: "Compliance Certificate",
+        documentSlot: slot,
+        fileSize: staged.fileSize,
+        fileType: staged.fileType,
+        previewUrl: staged.previewUrl,
+        file: staged.file,
       });
     }
 
@@ -481,8 +527,7 @@ function PropertyPortfolioContent() {
       setStoreVersion((v) => v + 1);
       setAddOpen(false);
       setAddForm(INITIAL_ADD_FORM);
-      setAttachedDocs([]);
-      setPendingFile(null);
+      setStagedSlotDocs({});
       const docSummary =
         createdDocuments.length > 0
           ? ` with ${createdDocuments.length} attached document${createdDocuments.length > 1 ? "s" : ""}`
@@ -622,26 +667,26 @@ function PropertyPortfolioContent() {
       {
         id: "property",
         accessorFn: (row) => row.property.title,
-        header: "Rentable Property",
+        header: "Properties",
         cell: ({ row }) => {
           const { property } = row.original;
           const reviewBadge = getReviewBadgeInfo(row.original);
-          const sharedStreet = `${property.address.addressLine1}, ${property.address.postcode}`;
+          const { roomBadge, addressLabel } = formatPropertyDirectoryDisplay(property);
 
           return (
             <div className="min-w-[220px] max-w-[300px] space-y-1">
               <div className="flex flex-wrap items-center gap-1.5">
-                {property.address.unitLabel && (
+                {roomBadge && (
                   <span className="inline-flex items-center rounded bg-[#102541]/10 px-1.5 py-0.5 text-[11px] font-semibold text-[#102541]">
-                    {property.address.unitLabel}
+                    {roomBadge}
                   </span>
                 )}
                 <Link
                   href={`/properties/${property.id}`}
                   className="truncate font-semibold text-[#102541] transition-colors hover:text-[#B8955C]"
-                  title={property.title}
+                  title={addressLabel}
                 >
-                  {property.address.unitLabel ? sharedStreet : property.title}
+                  {addressLabel}
                 </Link>
               </div>
               <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-[#6B7280]">
@@ -1425,83 +1470,13 @@ function PropertyPortfolioContent() {
               </div>
             </div>
 
-            {/* Attach Documents During Property Creation (Client Confirmed Requirement) */}
-            <div className="space-y-3 rounded-xl border border-[#E5E0D8] bg-[#FAF8F4]/60 p-4">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div>
-                  <h3 className="text-sm font-semibold text-[#102541]">
-                    Attach Initial Documents (Optional)
-                  </h3>
-                  <p className="text-xs text-[#6B7280]">
-                    Attach certificates, contracts, or onboarding files while creating this property.
-                  </p>
-                </div>
-                <select
-                  aria-label="Initial document category"
-                  className="h-9 rounded-lg border border-[#DCD6CC] bg-white px-2.5 text-xs"
-                  value={pendingDocCategory}
-                  onChange={(e) =>
-                    setPendingDocCategory(e.target.value as DocumentFile["category"])
-                  }
-                >
-                  <option value="Compliance Certificate">Compliance Certificate</option>
-                  <option value="Landlord Contract">Landlord Contract</option>
-                  <option value="Lease Agreement">Lease Agreement</option>
-                  <option value="Inspection Report">Inspection Report</option>
-                  <option value="Invoice">Invoice</option>
-                </select>
-              </div>
-
-              <FileUpload
-                selectedFile={pendingFile}
-                onFileSelect={setPendingFile}
-                label="Click to select a document or drag and drop"
-                helperText="PDF, DOCX, XLSX, PNG or JPG (stored in frontend session preview)"
-              />
-
-              {pendingFile && (
-                <div className="flex justify-end">
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    onClick={handleAttachPendingFile}
-                  >
-                    <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-                    Add to Attachment List
-                  </Button>
-                </div>
-              )}
-
-              {attachedDocs.length > 0 && (
-                <ul className="space-y-1.5">
-                  {attachedDocs.map((doc, idx) => (
-                    <li
-                      key={`${doc.name}-${idx}`}
-                      className="flex items-center justify-between gap-2 rounded-lg border border-[#E5E0D8] bg-white px-3 py-2 text-xs"
-                    >
-                      <div className="flex items-center gap-2 min-w-0">
-                        <FileText className="h-4 w-4 shrink-0 text-[#B8955C]" aria-hidden="true" />
-                        <span className="truncate font-medium text-[#102541]">{doc.name}</span>
-                        <span className="rounded bg-[#F5F1E9] px-1.5 py-0.5 text-[10px] font-medium text-[#6B7280]">
-                          {doc.category}
-                        </span>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setAttachedDocs((prev) => prev.filter((_, i) => i !== idx))
-                        }
-                        aria-label={`Remove ${doc.name}`}
-                        className="rounded p-1 text-[#6B7280] hover:bg-red-50 hover:text-red-700 cursor-pointer"
-                      >
-                        <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                      </button>
-                    </li>
-                  ))}
-                </ul>
-              )}
-            </div>
+            {/* Property Documents (Optional — EPC, EICR, Gas Safety Certificate, Property Licence) */}
+            <PropertyDocumentsSection
+              mode="add"
+              stagedFiles={stagedSlotDocs}
+              onSelectFile={handleSelectSlotDoc}
+              onClearStagedFile={handleClearSlotDoc}
+            />
 
             <DialogFooter>
               <Button type="button" variant="outline" onClick={() => setAddOpen(false)}>

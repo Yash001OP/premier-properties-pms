@@ -18,6 +18,11 @@ import {
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { useLandlordsStore } from "@/features/landlords/context/landlords-store-context";
+import {
+  VerificationDocumentsSection,
+  type VerificationDocumentsDraftMap,
+} from "@/features/landlords/components/verification-documents-section";
+import { LANDLORD_VERIFICATION_SLOTS } from "@/features/landlords/data/landlords-module-data";
 
 const addLandlordSchema = z
   .object({
@@ -82,6 +87,8 @@ export function AddLandlordView() {
   const { addLandlord } = useLandlordsStore();
   const [showSortCode, setShowSortCode] = useState(false);
   const [showAccountNumber, setShowAccountNumber] = useState(false);
+  const [verificationDrafts, setVerificationDrafts] =
+    useState<VerificationDocumentsDraftMap>({});
 
   const {
     register,
@@ -111,6 +118,20 @@ export function AddLandlordView() {
   const landlordType = useWatch({ control, name: "landlordType" }) ?? "Individual";
 
   const onSubmit = (values: AddLandlordFormValues) => {
+    const verificationDocuments = LANDLORD_VERIFICATION_SLOTS.flatMap((slot) => {
+      const staged = verificationDrafts[slot];
+      if (!staged) return [];
+      return [
+        {
+          slot,
+          name: staged.file.name,
+          fileSize: staged.fileSize,
+          previewUrl: staged.previewUrl,
+          file: staged.file,
+        },
+      ];
+    });
+
     const created = addLandlord({
       landlordType: values.landlordType,
       fullName: values.fullName,
@@ -130,10 +151,15 @@ export function AddLandlordView() {
       bankName: values.bankName,
       sortCode: values.sortCode,
       accountNumber: values.accountNumber,
+      verificationDocuments,
     });
 
+    const docSuffix =
+      verificationDocuments.length > 0
+        ? ` with ${verificationDocuments.length} verification document${verificationDocuments.length > 1 ? "s" : ""}`
+        : "";
     toast.success(
-      `Landlord ${created.profile.fullName} (${created.landlordCode}) saved (Mock preview)`
+      `Landlord ${created.profile.fullName} (${created.landlordCode}) saved${docSuffix}`
     );
     router.push(`/landlords/${created.id}`);
   };
@@ -537,6 +563,25 @@ export function AddLandlordView() {
             </div>
           </div>
         </section>
+
+        {/* Card 4: Landlord Verification Documents */}
+        <VerificationDocumentsSection
+          title="Landlord Verification Documents"
+          subtitle="Upload KYC, ownership, PEP, and sanctions screening documents (PDF, JPG, PNG, WEBP — max 20 MB). Uploads are optional."
+          slots={LANDLORD_VERIFICATION_SLOTS}
+          mode="add"
+          stagedFiles={verificationDrafts}
+          onSelectFile={(slot, staged) =>
+            setVerificationDrafts((prev) => ({ ...prev, [slot]: staged }))
+          }
+          onClearStagedFile={(slot) =>
+            setVerificationDrafts((prev) => {
+              const next = { ...prev };
+              delete next[slot];
+              return next;
+            })
+          }
+        />
 
         {/* Bottom Actions */}
         <div className="flex items-center justify-end gap-3 pt-1">

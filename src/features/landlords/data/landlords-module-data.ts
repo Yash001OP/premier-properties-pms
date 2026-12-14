@@ -1,7 +1,29 @@
 export type LandlordEntityType = "Individual" | "Company";
 export type LandlordRecordStatus = "Active" | "Archived";
 export type LandlordBranch = "London" | "Essex" | "Kent";
+export type LandlordVerificationDocSlot =
+  | "Landlord ID"
+  | "Proof of Ownership"
+  | "PEP Search"
+  | "Sanctions Search";
+
+export const LANDLORD_VERIFICATION_SLOTS: readonly LandlordVerificationDocSlot[] = [
+  "Landlord ID",
+  "Proof of Ownership",
+  "PEP Search",
+  "Sanctions Search",
+] as const;
+
+export const PRIVATE_TENANCY_VERIFICATION_SLOTS: readonly LandlordVerificationDocSlot[] = [
+  "PEP Search",
+  "Sanctions Search",
+] as const;
+
 export type LandlordDocumentCategory =
+  | "Landlord ID"
+  | "Proof of Ownership"
+  | "PEP Search"
+  | "Sanctions Search"
   | "Agreement"
   | "Bank Details"
   | "ID & Supporting"
@@ -56,11 +78,14 @@ export interface LandlordDocumentRecord {
   id: string;
   name: string;
   category: LandlordDocumentCategory;
+  verificationSlot?: LandlordVerificationDocSlot;
   uploadedDate: string;
   uploadedBy: string;
   access: "Confidential" | "Internal" | "Shared";
   fileSize?: string;
   notes?: string;
+  previewUrl?: string | null;
+  linkedTenancyId?: string | null;
 }
 
 export interface LandlordRecord {
@@ -82,6 +107,10 @@ export const LANDLORD_BRANCHES: readonly LandlordBranch[] = [
 ] as const;
 
 export const LANDLORD_DOCUMENT_CATEGORIES: readonly LandlordDocumentCategory[] = [
+  "Landlord ID",
+  "Proof of Ownership",
+  "PEP Search",
+  "Sanctions Search",
   "Agreement",
   "Bank Details",
   "ID & Supporting",
@@ -89,6 +118,66 @@ export const LANDLORD_DOCUMENT_CATEGORIES: readonly LandlordDocumentCategory[] =
   "Tax & Compliance",
   "Other",
 ] as const;
+
+export function inferLandlordVerificationSlot(
+  doc: Pick<LandlordDocumentRecord, "verificationSlot" | "category" | "name">
+): LandlordVerificationDocSlot | null {
+  if (doc.verificationSlot) return doc.verificationSlot;
+  if (
+    doc.category === "Landlord ID" ||
+    doc.category === "Proof of Ownership" ||
+    doc.category === "PEP Search" ||
+    doc.category === "Sanctions Search"
+  ) {
+    return doc.category;
+  }
+  const n = doc.name.toLowerCase();
+  if (n.includes("pep")) return "PEP Search";
+  if (n.includes("sanction")) return "Sanctions Search";
+  if (
+    doc.category === "Property Ownership" ||
+    n.includes("ownership") ||
+    n.includes("title deed") ||
+    n.includes("land registry")
+  ) {
+    return "Proof of Ownership";
+  }
+  if (
+    doc.category === "ID & Supporting" ||
+    n.includes("passport") ||
+    n.includes("driving licence") ||
+    n.includes("landlord id") ||
+    n.includes("_id_")
+  ) {
+    return "Landlord ID";
+  }
+  return null;
+}
+
+export function findLandlordForProperty(
+  landlords: LandlordRecord[],
+  propertyId?: string,
+  propertyName?: string
+): LandlordRecord | undefined {
+  if (propertyId) {
+    const byId = landlords.find((l) =>
+      l.linkedProperties.some((p) => p.propertyId === propertyId)
+    );
+    if (byId) return byId;
+  }
+  if (propertyName) {
+    const normalized = propertyName.trim().toLowerCase();
+    const byAddress = landlords.find((l) =>
+      l.linkedProperties.some(
+        (p) =>
+          p.propertyAddress.toLowerCase().includes(normalized) ||
+          normalized.includes(p.propertyAddress.toLowerCase())
+      )
+    );
+    if (byAddress) return byAddress;
+  }
+  return undefined;
+}
 
 export function formatLandlordAddress(address: LandlordProfile["address"]): string {
   return [address.line1, address.line2, address.townCity, address.postcode]

@@ -17,21 +17,45 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { PermissionGate } from "@/components/shared/permission-gate";
+import { usePermissions } from "@/hooks/use-permissions";
+import {
+  DocumentPreviewDialog,
+  type PreviewDocumentData,
+} from "@/features/properties/shared/document-preview-dialog";
+import { triggerMockPdfDownload } from "@/features/properties/shared/download-helper";
+import { VerificationDocumentsSection, type VerificationDocumentsDraftMap } from "@/features/landlords/components/verification-documents-section";
 import { useLandlordsStore } from "@/features/landlords/context/landlords-store-context";
 import {
   LANDLORD_BRANCHES,
+  LANDLORD_VERIFICATION_SLOTS,
+  inferLandlordVerificationSlot,
   type LandlordBranch,
+  type LandlordDocumentRecord,
   type LandlordEntityType,
   type LandlordRecordStatus,
+  type LandlordVerificationDocSlot,
 } from "@/features/landlords/data/landlords-module-data";
 import { cn } from "@/lib/utils";
 
 export function LandlordDetailsShell({ landlordId }: { landlordId: string }) {
   const pathname = usePathname();
-  const { getLandlordById, updateLandlord } = useLandlordsStore();
+  const { can } = usePermissions();
+  const canManageFiles = can("files:write");
+  const {
+    getLandlordById,
+    updateLandlord,
+    upsertVerificationDocument,
+    removeLandlordDocument,
+  } = useLandlordsStore();
   const landlord = getLandlordById(landlordId);
 
   const [editOpen, setEditOpen] = useState(false);
+  const [editVerificationDrafts, setEditVerificationDrafts] =
+    useState<VerificationDocumentsDraftMap>({});
+  const [editRemovedSlots, setEditRemovedSlots] = useState<
+    Partial<Record<LandlordVerificationDocSlot, boolean>>
+  >({});
+  const [previewDoc, setPreviewDoc] = useState<PreviewDocumentData | null>(null);
   const [formState, setFormState] = useState({
     landlordType: (landlord?.profile.landlordType ?? "Individual") as LandlordEntityType,
     fullName: landlord?.profile.fullName ?? "",
@@ -57,6 +81,16 @@ export function LandlordDetailsShell({ landlordId }: { landlordId: string }) {
     { label: "Documents", href: `${baseHref}/documents`, exact: false },
   ];
 
+  const existingVerificationBySlot: Partial<
+    Record<LandlordVerificationDocSlot, LandlordDocumentRecord>
+  > = {};
+  for (const doc of landlord.documents) {
+    const slot = inferLandlordVerificationSlot(doc);
+    if (slot && !existingVerificationBySlot[slot]) {
+      existingVerificationBySlot[slot] = doc;
+    }
+  }
+
   const handleOpenEdit = () => {
     setFormState({
       landlordType: landlord.profile.landlordType,
@@ -74,7 +108,49 @@ export function LandlordDetailsShell({ landlordId }: { landlordId: string }) {
       bankName: landlord.bankDetails.bankName,
       accountHolder: landlord.bankDetails.accountHolder,
     });
+    setEditVerificationDrafts({});
+    setEditRemovedSlots({});
     setEditOpen(true);
+  };
+
+  const handleViewVerificationDoc = (doc: LandlordDocumentRecord) => {
+    if (doc.previewUrl) {
+      window.open(doc.previewUrl, "_blank", "noopener,noreferrer");
+      return;
+    }
+    setPreviewDoc({
+      name: doc.name,
+      category: doc.category,
+      fileSize: doc.fileSize,
+      subtitle: `${landlord.profile.fullName} (${landlord.landlordCode})`,
+      metadata: [
+        { label: "Document Name", value: doc.name },
+        { label: "Category", value: doc.category },
+        { label: "Uploaded Date", value: doc.uploadedDate },
+        { label: "Uploaded By", value: doc.uploadedBy },
+      ],
+    });
+  };
+
+  const handleDownloadVerificationDoc = (doc: LandlordDocumentRecord) => {
+    if (doc.previewUrl) {
+      const link = document.createElement("a");
+      link.href = doc.previewUrl;
+      link.download = doc.name;
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      toast.success(`Downloaded ${doc.name}`);
+      return;
+    }
+    triggerMockPdfDownload(doc.name, doc.name, [
+      `Landlord: ${landlord.profile.fullName} (${landlord.landlordCode})`,
+      `Category: ${doc.category}`,
+      `Uploaded Date: ${doc.uploadedDate}`,
+    ]);
+    toast.success(`Downloaded ${doc.name} (Mock preview)`);
   };
 
   const handleSaveEdit = (e: React.FormEvent) => {
@@ -84,8 +160,36 @@ export function LandlordDetailsShell({ landlordId }: { landlordId: string }) {
       return;
     }
     updateLandlord(landlord.id, formState);
+
+    let docChanges = 0;
+    if (canManageFiles) {
+      for (const slot of LANDLORD_VERIFICATION_SLOTS) {
+        const staged = editVerificationDrafts[slot];
+        const existing = existingVerificationBySlot[slot];
+        if (staged) {
+          upsertVerificationDocument(landlord.id, {
+            slot,
+            name: staged.file.name,
+            fileSize: staged.fileSize,
+            previewUrl: staged.previewUrl,
+            file: staged.file,
+          });
+          docChanges += 1;
+        } else if (editRemovedSlots[slot] && existing) {
+          removeLandlordDocument(landlord.id, existing.id);
+          docChanges += 1;
+        }
+      }
+    }
+
+    setEditVerificationDrafts({});
+    setEditRemovedSlots({});
     setEditOpen(false);
-    toast.success("Landlord profile updated (Mock preview)");
+    const docNote =
+      docChanges > 0
+        ? ` and updated ${docChanges} verification document${docChanges > 1 ? "s" : ""}`
+        : "";
+    toast.success(`Landlord profile updated${docNote}`);
   };
 
   return (
@@ -170,8 +274,17 @@ export function LandlordDetailsShell({ landlordId }: { landlordId: string }) {
       </nav>
 
       {/* Edit Landlord Modal */}
-      <Dialog open={editOpen} onOpenChange={setEditOpen}>
-        <DialogContent className="max-w-lg max-h-[90vh] overflow-y-auto">
+      <Dialog
+        open={editOpen}
+        onOpenChange={(nextOpen) => {
+          setEditOpen(nextOpen);
+          if (!nextOpen) {
+            setEditVerificationDrafts({});
+            setEditRemovedSlots({});
+          }
+        }}
+      >
+        <DialogContent className="max-w-2xl max-h-[90vh] overflow-y-auto">
           <DialogHeader>
             <DialogTitle>Edit Landlord</DialogTitle>
             <DialogDescription>
@@ -303,8 +416,40 @@ export function LandlordDetailsShell({ landlordId }: { landlordId: string }) {
               </div>
             </div>
 
+            <VerificationDocumentsSection
+              title="Landlord Verification Documents"
+              subtitle="Upload, replace, view, download, or remove KYC, ownership, PEP, and sanctions checks."
+              slots={LANDLORD_VERIFICATION_SLOTS}
+              mode="edit"
+              stagedFiles={editVerificationDrafts}
+              existingBySlot={existingVerificationBySlot}
+              removedSlots={editRemovedSlots}
+              canUpload={canManageFiles}
+              canRemove={canManageFiles}
+              onSelectFile={(slot, staged) => {
+                setEditVerificationDrafts((prev) => ({ ...prev, [slot]: staged }));
+                setEditRemovedSlots((prev) => ({ ...prev, [slot]: false }));
+              }}
+              onClearStagedFile={(slot) =>
+                setEditVerificationDrafts((prev) => {
+                  const next = { ...prev };
+                  delete next[slot];
+                  return next;
+                })
+              }
+              onMarkRemoveExisting={(slot) =>
+                setEditRemovedSlots((prev) => ({ ...prev, [slot]: true }))
+              }
+              onUndoRemoveExisting={(slot) =>
+                setEditRemovedSlots((prev) => ({ ...prev, [slot]: false }))
+              }
+              onViewExisting={handleViewVerificationDoc}
+              onDownloadExisting={handleDownloadVerificationDoc}
+              className="bg-[#FAF8F4]/40 p-4"
+            />
+
             <DialogFooter>
-              <Button variant="outline" onClick={() => setEditOpen(false)}>
+              <Button type="button" variant="outline" onClick={() => setEditOpen(false)}>
                 Cancel
               </Button>
               <Button
@@ -317,6 +462,11 @@ export function LandlordDetailsShell({ landlordId }: { landlordId: string }) {
           </form>
         </DialogContent>
       </Dialog>
+
+      <DocumentPreviewDialog
+        document={previewDoc}
+        onOpenChange={(open) => !open && setPreviewDoc(null)}
+      />
     </div>
   );
 }

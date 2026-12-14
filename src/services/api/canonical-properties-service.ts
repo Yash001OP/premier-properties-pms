@@ -1,4 +1,4 @@
-import { apiRequest, IS_MOCK_MODE } from "@/lib/api-client";
+import { API_BASE_URL, apiRequest, IS_MOCK_MODE } from "@/lib/api-client";
 import {
   CANONICAL_PORTFOLIO_STORE,
   deriveBuildingMetrics,
@@ -42,6 +42,7 @@ import type {
   MigrationManifestEntry,
   MigrationSourceDataset,
   PropertyCategory,
+  PropertyDocumentSlot,
   PropertyImage,
   PropertyPaymentSummary,
   PropertyPortfolioTabStatus,
@@ -189,8 +190,11 @@ function generateNextPropertyCode(
 export interface InitialDocumentAttachmentInput {
   name: string;
   category: DocumentFile["category"];
+  documentSlot?: PropertyDocumentSlot | null;
   fileSize: string;
   fileType: DocumentFile["fileType"];
+  previewUrl?: string | null;
+  file?: File;
 }
 
 export interface CreateCanonicalPropertyInput {
@@ -238,10 +242,74 @@ export interface UpdateCanonicalPropertyPatch {
 export interface AddCanonicalDocumentInput {
   name: string;
   category: DocumentFile["category"];
+  documentSlot?: PropertyDocumentSlot | null;
   fileSize: string;
   fileType: DocumentFile["fileType"];
   uploadedBy?: string;
   expiryDate?: string | null;
+  previewUrl?: string | null;
+  file?: File;
+}
+
+export function inferPropertyDocumentSlot(
+  doc: Pick<CanonicalDocumentRecord, "documentSlot" | "name">
+): PropertyDocumentSlot | null {
+  if (doc.documentSlot) return doc.documentSlot;
+  const n = doc.name.toLowerCase();
+  if (n.includes("epc") || n.includes("energy performance")) return "EPC";
+  if (n.includes("eicr") || n.includes("electrical")) return "EICR";
+  if (n.includes("gas safety") || n.includes("cp12") || n.includes("gas cert")) {
+    return "Gas Safety Certificate";
+  }
+  if (n.includes("licence") || n.includes("license")) return "Property Licence";
+  return null;
+}
+
+async function uploadToBackendFilesApi(
+  file: File,
+  meta: {
+    name: string;
+    category: string;
+    propertyId: string;
+    branchId: string;
+    entityReference: string;
+  }
+): Promise<{ id?: string; webViewUrl?: string | null } | null> {
+  if (IS_MOCK_MODE) return null;
+  const form = new FormData();
+  form.append("file", file);
+  form.append("name", meta.name);
+  form.append("category", meta.category);
+  form.append("entityType", "Property");
+  form.append("propertyId", meta.propertyId);
+  form.append("branchId", meta.branchId);
+  form.append("entityReference", meta.entityReference);
+
+  const response = await fetch(`${API_BASE_URL}/files`, {
+    method: "POST",
+    credentials: "include",
+    body: form,
+  });
+  if (!response.ok) {
+    throw new Error(`Document upload failed (${response.status})`);
+  }
+  const json = (await response.json()) as {
+    data?: { id?: string; webViewUrl?: string | null };
+    id?: string;
+    webViewUrl?: string | null;
+  };
+  return json.data ?? json;
+}
+
+async function deleteFromBackendFilesApi(documentId: string): Promise<void> {
+  if (IS_MOCK_MODE) return;
+  const response = await fetch(`${API_BASE_URL}/files/${encodeURIComponent(documentId)}`, {
+    method: "DELETE",
+    credentials: "include",
+  });
+  if (!response.ok && response.status !== 404) {
+    throw new Error(`Document removal failed (${response.status})`);
+  }
 }
 
 export interface AddCanonicalInspectionInput {
@@ -518,37 +586,55 @@ export const canonicalPropertiesService = {
       manifestId: `session-key-${id}`,
     };
 
-    const createdDocuments: CanonicalDocumentRecord[] = (input.initialDocuments ?? []).map(
-      (doc, idx) => {
-        const docId = nextSessionId("doc-new");
-        return {
-          id: docId,
+    const createdDocuments: CanonicalDocumentRecord[] = [];
+    for (let idx = 0; idx < (input.initialDocuments ?? []).length; idx += 1) {
+      const doc = (input.initialDocuments ?? [])[idx];
+      let docId = nextSessionId("doc-new");
+      let previewUrl = doc.previewUrl ?? null;
+
+      if (!IS_MOCK_MODE && doc.file) {
+        const uploaded = await uploadToBackendFilesApi(doc.file, {
           name: doc.name,
           category: doc.category,
-          entityType: "Property",
-          entityReference: `${code} — ${title}`,
-          branchId: createdProperty.branchId,
-          uploadedBy: "Current User",
-          uploadedAt: today,
-          expiryDate: null,
-          fileSize: doc.fileSize,
-          fileType: doc.fileType,
-          scope: "property",
-          scopeConfirmationStatus: "confirmed",
           propertyId: createdProperty.id,
-          buildingGroupId: createdProperty.buildingGroupId ?? null,
-          provenance: "session_preview",
-          sourceDataset: "FRONTEND_SESSION",
-          originalRecordId: `doc-${id}-${idx}`,
-          legacyPropertyId: null,
-          legacyUnitId: null,
-          legacyUnitCode: null,
-          scopeNote: "Temporary browser-session document attached during property creation.",
-          unresolvedIssues: [],
-          manifestId: `session-doc-${id}-${idx}`,
-        };
+          branchId: createdProperty.branchId,
+          entityReference: `${code} — ${title}`,
+        });
+        if (uploaded?.id) docId = uploaded.id;
+        if (uploaded?.webViewUrl) previewUrl = uploaded.webViewUrl;
       }
-    );
+
+      createdDocuments.push({
+        id: docId,
+        name: doc.name,
+        category: doc.category,
+        documentSlot: doc.documentSlot ?? null,
+        entityType: "Property",
+        entityReference: `${code} — ${title}`,
+        branchId: createdProperty.branchId,
+        uploadedBy: "Current User",
+        uploadedAt: today,
+        expiryDate: null,
+        fileSize: doc.fileSize,
+        fileType: doc.fileType,
+        previewUrl,
+        scope: "property",
+        scopeConfirmationStatus: "confirmed",
+        propertyId: createdProperty.id,
+        buildingGroupId: createdProperty.buildingGroupId ?? null,
+        provenance: "session_preview",
+        sourceDataset: "FRONTEND_SESSION",
+        originalRecordId: `doc-${id}-${idx}`,
+        legacyPropertyId: null,
+        legacyUnitId: null,
+        legacyUnitCode: null,
+        scopeNote: IS_MOCK_MODE
+          ? "Temporary browser-session document attached during property creation."
+          : "Uploaded to backend Files API.",
+        unresolvedIssues: [],
+        manifestId: `session-doc-${id}-${idx}`,
+      });
+    }
 
     sessionStore = {
       ...sessionStore,
@@ -625,11 +711,26 @@ export const canonicalPropertiesService = {
     const prop = sessionStore.properties.find((p) => p.id === propertyId);
     if (!prop) throw new Error("Property not found");
     const today = new Date().toISOString().slice(0, 10);
-    const id = nextSessionId("doc-prop");
+    let id = nextSessionId("doc-prop");
+    let previewUrl = input.previewUrl ?? null;
+
+    if (!IS_MOCK_MODE && input.file) {
+      const uploaded = await uploadToBackendFilesApi(input.file, {
+        name: input.name,
+        category: input.category,
+        propertyId: prop.id,
+        branchId: prop.branchId,
+        entityReference: `${prop.code} — ${prop.title}`,
+      });
+      if (uploaded?.id) id = uploaded.id;
+      if (uploaded?.webViewUrl) previewUrl = uploaded.webViewUrl;
+    }
+
     const created: CanonicalDocumentRecord = {
       id,
       name: input.name,
       category: input.category,
+      documentSlot: input.documentSlot ?? null,
       entityType: "Property",
       entityReference: `${prop.code} — ${prop.title}`,
       branchId: prop.branchId,
@@ -638,6 +739,7 @@ export const canonicalPropertiesService = {
       expiryDate: input.expiryDate ?? null,
       fileSize: input.fileSize,
       fileType: input.fileType,
+      previewUrl,
       scope: "property",
       scopeConfirmationStatus: "confirmed",
       propertyId: prop.id,
@@ -648,7 +750,9 @@ export const canonicalPropertiesService = {
       legacyPropertyId: prop.legacyRefs.legacyPropertyId ?? null,
       legacyUnitId: prop.legacyRefs.legacyUnitId ?? null,
       legacyUnitCode: prop.legacyRefs.legacyUnitCode ?? null,
-      scopeNote: "Temporary browser-session document (not persisted).",
+      scopeNote: IS_MOCK_MODE
+        ? "Temporary browser-session document (not persisted)."
+        : "Uploaded to backend Files API.",
       unresolvedIssues: [],
       manifestId: `session-${id}`,
     };
@@ -658,6 +762,60 @@ export const canonicalPropertiesService = {
     };
     notifySubscribers();
     return created;
+  },
+
+  async upsertPropertySlotDocument(
+    propertyId: string,
+    slot: PropertyDocumentSlot,
+    input: AddCanonicalDocumentInput
+  ): Promise<CanonicalDocumentRecord> {
+    const existingForSlot = sessionStore.documents.filter(
+      (d) =>
+        d.propertyId === propertyId &&
+        d.scope === "property" &&
+        d.provenance !== "helper_generated_demo" &&
+        inferPropertyDocumentSlot(d) === slot
+    );
+
+    const created = await this.addPropertyDocument(propertyId, {
+      ...input,
+      documentSlot: slot,
+    });
+
+    if (existingForSlot.length > 0) {
+      const existingIds = new Set(existingForSlot.map((d) => d.id));
+      if (!IS_MOCK_MODE) {
+        for (const oldDoc of existingForSlot) {
+          await deleteFromBackendFilesApi(oldDoc.id).catch(() => {});
+        }
+      }
+      sessionStore = {
+        ...sessionStore,
+        documents: sessionStore.documents.filter((d) => !existingIds.has(d.id)),
+      };
+      notifySubscribers();
+    }
+
+    return created;
+  },
+
+  async removePropertyDocument(propertyId: string, documentId: string): Promise<boolean> {
+    await delay(60);
+    const target = sessionStore.documents.find(
+      (d) => d.id === documentId && d.propertyId === propertyId
+    );
+    if (!target) return false;
+
+    if (!IS_MOCK_MODE) {
+      await deleteFromBackendFilesApi(documentId);
+    }
+
+    sessionStore = {
+      ...sessionStore,
+      documents: sessionStore.documents.filter((d) => d.id !== documentId),
+    };
+    notifySubscribers();
+    return true;
   },
 
   async addPropertyInspection(

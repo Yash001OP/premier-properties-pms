@@ -69,6 +69,10 @@ export function LandlordDocumentsView({ landlordId }: { landlordId: string }) {
   if (!landlord) return null;
 
   const handleOpenPreview = (doc: LandlordDocumentRecord) => {
+    if (doc.previewUrl) {
+      window.open(doc.previewUrl, "_blank", "noopener,noreferrer");
+      return;
+    }
     setPreviewDoc({
       name: doc.name,
       category: doc.category,
@@ -86,6 +90,18 @@ export function LandlordDocumentsView({ landlordId }: { landlordId: string }) {
   };
 
   const handleDownload = (doc: LandlordDocumentRecord) => {
+    if (doc.previewUrl) {
+      const link = document.createElement("a");
+      link.href = doc.previewUrl;
+      link.download = doc.name;
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      toast.success(`Downloaded ${doc.name}`);
+      return;
+    }
     triggerMockPdfDownload(doc.name, doc.name, [
       `Landlord: ${landlord.profile.fullName} (${landlord.landlordCode})`,
       `Category: ${doc.category}`,

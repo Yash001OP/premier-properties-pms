@@ -19,7 +19,7 @@ import {
 
 export interface CreateMaintenanceJobPayload {
   propertyId: string;
-  unitName: string;
+  unitName?: string;
   issueTitle: string;
   issueDescription: string;
   priority: MaintenancePriority;
@@ -142,7 +142,7 @@ export function MaintenanceStoreProvider({
         propertyName: property.propertyName,
         postcode: property.postcode,
         branch: property.branch,
-        unitName: payload.unitName,
+        unitName: payload.unitName?.trim() ?? "",
         issueTitle: payload.issueTitle.trim(),
         issueDescription: payload.issueDescription.trim(),
         priority: payload.priority,

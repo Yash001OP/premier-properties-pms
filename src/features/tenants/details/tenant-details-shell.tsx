@@ -17,19 +17,42 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { PermissionGate } from "@/components/shared/permission-gate";
+import { usePermissions } from "@/hooks/use-permissions";
+import {
+  DocumentPreviewDialog,
+  type PreviewDocumentData,
+} from "@/features/properties/shared/document-preview-dialog";
+import { triggerMockPdfDownload } from "@/features/properties/shared/download-helper";
+import {
+  TenancyAgreementUpload,
+  type StagedTenancyAgreementFile,
+} from "@/features/tenants/components/tenancy-agreement-upload";
 import { useTenantsStore } from "@/features/tenants/context/tenants-store-context";
 import {
   TENANT_RELATIONSHIPS,
+  findTenancyAgreementDocument,
+  type TenantDocumentRecord,
   type TenantRecordStatus,
 } from "@/features/tenants/data/tenants-module-data";
 import { cn } from "@/lib/utils";
 
 export function TenantDetailsShell({ tenantId }: { tenantId: string }) {
   const pathname = usePathname();
-  const { getTenantById, updateTenantProfile } = useTenantsStore();
+  const { can } = usePermissions();
+  const canManageAgreement = can("files:write");
+  const {
+    getTenantById,
+    updateTenantProfile,
+    upsertTenancyAgreement,
+    removeTenancyAgreement,
+  } = useTenantsStore();
   const tenant = getTenantById(tenantId);
 
   const [editOpen, setEditOpen] = useState(false);
+  const [editAgreementDraft, setEditAgreementDraft] =
+    useState<StagedTenancyAgreementFile | null>(null);
+  const [removeAgreementFlag, setRemoveAgreementFlag] = useState(false);
+  const [previewDoc, setPreviewDoc] = useState<PreviewDocumentData | null>(null);
   const [formState, setFormState] = useState({
     title: tenant?.profile.title ?? "Mr",
     firstName: tenant?.profile.firstName ?? "",
@@ -53,6 +76,8 @@ export function TenantDetailsShell({ tenantId }: { tenantId: string }) {
     { label: "History", href: `${baseHref}/history`, exact: false },
   ];
 
+  const existingAgreementDoc = findTenancyAgreementDocument(tenant) ?? null;
+
   const openEditModal = () => {
     setFormState({
       title: tenant.profile.title,
@@ -66,7 +91,51 @@ export function TenantDetailsShell({ tenantId }: { tenantId: string }) {
       emergencyPhone: tenant.profile.emergencyContact.phone,
       status: tenant.status,
     });
+    setEditAgreementDraft(null);
+    setRemoveAgreementFlag(false);
     setEditOpen(true);
+  };
+
+  const handlePreviewAgreement = (doc: TenantDocumentRecord) => {
+    const directUrl = doc.previewUrl ?? tenant.placement.agreementDocumentUrl;
+    if (directUrl) {
+      window.open(directUrl, "_blank", "noopener,noreferrer");
+      return;
+    }
+    setPreviewDoc({
+      name: doc.name,
+      category: "Tenancy Agreement",
+      fileSize: doc.fileSize,
+      subtitle: `${tenant.profile.fullName} (${tenant.tenantCode})`,
+      metadata: [
+        { label: "Document Name", value: doc.name },
+        { label: "Category", value: "Tenancy Agreement" },
+        { label: "Uploaded Date", value: doc.uploadedDate },
+        { label: "Uploaded By", value: doc.uploadedBy },
+      ],
+    });
+  };
+
+  const handleDownloadAgreement = (doc: TenantDocumentRecord) => {
+    const directUrl = doc.previewUrl ?? tenant.placement.agreementDocumentUrl;
+    if (directUrl) {
+      const link = document.createElement("a");
+      link.href = directUrl;
+      link.download = doc.name;
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      toast.success(`Downloaded ${doc.name}`);
+      return;
+    }
+    triggerMockPdfDownload(doc.name, `Tenancy Agreement — ${tenant.profile.fullName}`, [
+      `Tenant: ${tenant.profile.fullName} (${tenant.tenantCode})`,
+      `Category: Tenancy Agreement`,
+      `Uploaded Date: ${doc.uploadedDate}`,
+    ]);
+    toast.success(`Downloaded ${doc.name} (Mock preview)`);
   };
 
   const handleSaveEdit = (e: React.FormEvent) => {
@@ -76,8 +145,24 @@ export function TenantDetailsShell({ tenantId }: { tenantId: string }) {
       return;
     }
     updateTenantProfile(tenant.id, formState);
+
+    if (canManageAgreement) {
+      if (editAgreementDraft) {
+        upsertTenancyAgreement(tenant.id, {
+          name: editAgreementDraft.file.name,
+          fileSize: editAgreementDraft.fileSize,
+          previewUrl: editAgreementDraft.previewUrl,
+          file: editAgreementDraft.file,
+        });
+      } else if (removeAgreementFlag && existingAgreementDoc) {
+        removeTenancyAgreement(tenant.id);
+      }
+    }
+
+    setEditAgreementDraft(null);
+    setRemoveAgreementFlag(false);
     setEditOpen(false);
-    toast.success("Tenant record updated (Mock preview)");
+    toast.success("Tenant record updated");
   };
 
   const statusBadgeClass =
@@ -174,8 +259,17 @@ export function TenantDetailsShell({ tenantId }: { tenantId: string }) {
       </nav>
 
       {/* Edit Tenant Dialog */}
-      <Dialog open={editOpen} onOpenChange={setEditOpen}>
-        <DialogContent className="max-w-lg">
+      <Dialog
+        open={editOpen}
+        onOpenChange={(nextOpen) => {
+          setEditOpen(nextOpen);
+          if (!nextOpen) {
+            setEditAgreementDraft(null);
+            setRemoveAgreementFlag(false);
+          }
+        }}
+      >
+        <DialogContent className="max-h-[90vh] max-w-xl overflow-y-auto">
           <DialogHeader>
             <DialogTitle>Edit Tenant Profile</DialogTitle>
             <DialogDescription>
@@ -303,8 +397,29 @@ export function TenantDetailsShell({ tenantId }: { tenantId: string }) {
               </div>
             </div>
 
+            <div className="border-t border-[#EEEAE2] pt-3">
+              <TenancyAgreementUpload
+                mode="edit"
+                inputId="edit-tenancy-agreement"
+                stagedFile={editAgreementDraft}
+                existingDoc={existingAgreementDoc}
+                markedForRemoval={removeAgreementFlag}
+                canUpload={canManageAgreement}
+                canRemove={canManageAgreement}
+                onSelectFile={(staged) => {
+                  setEditAgreementDraft(staged);
+                  setRemoveAgreementFlag(false);
+                }}
+                onClearStagedFile={() => setEditAgreementDraft(null)}
+                onMarkRemoveExisting={() => setRemoveAgreementFlag(true)}
+                onUndoRemoveExisting={() => setRemoveAgreementFlag(false)}
+                onPreviewExisting={handlePreviewAgreement}
+                onDownloadExisting={handleDownloadAgreement}
+              />
+            </div>
+
             <DialogFooter>
-              <Button variant="outline" onClick={() => setEditOpen(false)}>
+              <Button type="button" variant="outline" onClick={() => setEditOpen(false)}>
                 Cancel
               </Button>
               <Button
@@ -317,6 +432,11 @@ export function TenantDetailsShell({ tenantId }: { tenantId: string }) {
           </form>
         </DialogContent>
       </Dialog>
+
+      <DocumentPreviewDialog
+        document={previewDoc}
+        onOpenChange={(open) => !open && setPreviewDoc(null)}
+      />
     </div>
   );
 }

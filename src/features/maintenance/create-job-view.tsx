@@ -39,7 +39,6 @@ import { cn } from "@/lib/utils";
 
 const createJobSchema = z.object({
   propertyId: z.string().min(1, "Select a property"),
-  unitName: z.string().min(1, "Select a unit"),
   issueTitle: z.string().trim().min(3, "Issue title must be at least 3 characters"),
   issueDescription: z
     .string()
@@ -90,7 +89,6 @@ export function CreateJobView() {
     resolver: zodResolver(createJobSchema),
     defaultValues: {
       propertyId: "",
-      unitName: "",
       issueTitle: "",
       issueDescription: "",
       priority: "Urgent",
@@ -104,7 +102,6 @@ export function CreateJobView() {
   });
 
   const selectedPropertyId = useWatch({ control, name: "propertyId" }) ?? "";
-  const selectedUnitName = useWatch({ control, name: "unitName" }) ?? "";
   const selectedPriority = useWatch({ control, name: "priority" }) ?? "Urgent";
   const selectedSource = useWatch({ control, name: "source" }) ?? "Staff";
   const selectedAssignType = useWatch({ control, name: "assignType" }) ?? "Contractor";
@@ -116,11 +113,6 @@ export function CreateJobView() {
   const selectedProperty = useMemo(
     () => MAINTENANCE_PROPERTIES.find((p) => p.propertyId === selectedPropertyId) ?? null,
     [selectedPropertyId]
-  );
-
-  const selectedUnitObj = useMemo(
-    () => selectedProperty?.units.find((u) => u.unitName === selectedUnitName) ?? null,
-    [selectedProperty, selectedUnitName]
   );
 
   const assigneeOptions: MaintenanceAssignee[] = useMemo(
@@ -138,8 +130,6 @@ export function CreateJobView() {
 
   const handlePropertyChange = (nextPropertyId: string) => {
     setValue("propertyId", nextPropertyId, { shouldValidate: true });
-    // Mandatory Req #1: reset selected unit whenever property changes
-    setValue("unitName", "", { shouldValidate: false });
   };
 
   const handleAssignTypeChange = (nextType: MaintenanceAssigneeType) => {
@@ -182,7 +172,6 @@ export function CreateJobView() {
     if (!can("maintenance:write")) return;
     const created = createJob({
       propertyId: values.propertyId,
-      unitName: values.unitName,
       issueTitle: values.issueTitle,
       issueDescription: values.issueDescription,
       priority: values.priority as MaintenancePriority,
@@ -223,7 +212,7 @@ export function CreateJobView() {
           Create Maintenance Job
         </h1>
         <p className="mt-0.5 text-sm text-[#6B7280]">
-          Log a new maintenance job for a property or unit.
+          Log a new maintenance job for a property.
         </p>
       </div>
 
@@ -238,79 +227,40 @@ export function CreateJobView() {
                 <h2 className="text-base font-bold">Job Details</h2>
               </div>
 
-              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-                <div className="space-y-1.5">
-                  <label
-                    htmlFor="cj-property"
-                    className="block text-sm font-semibold text-[#1E242E]"
-                  >
-                    Property *
-                  </label>
-                  <select
-                    id="cj-property"
-                    value={selectedPropertyId}
-                    onChange={(e) => handlePropertyChange(e.target.value)}
-                    className={inputClass}
-                  >
-                    <option value="">Select Property</option>
-                    {MAINTENANCE_PROPERTIES.map((prop) => (
-                      <option key={prop.propertyId} value={prop.propertyId}>
-                        {prop.propertyName} ({prop.branch})
-                      </option>
-                    ))}
-                  </select>
-                  {errors.propertyId && (
-                    <p className="text-xs text-red-600">{errors.propertyId.message}</p>
-                  )}
-                </div>
-
-                <div className="space-y-1.5">
-                  <label
-                    htmlFor="cj-unit"
-                    className="block text-sm font-semibold text-[#1E242E]"
-                  >
-                    Unit *
-                  </label>
-                  <select
-                    id="cj-unit"
-                    {...register("unitName")}
-                    disabled={!selectedProperty}
-                    className={cn(
-                      inputClass,
-                      !selectedProperty && "bg-[#F8F9FA] text-[#9CA3AF] cursor-not-allowed"
-                    )}
-                  >
-                    <option value="">
-                      {selectedProperty ? "Select Unit" : "Select Property First"}
+              <div className="space-y-1.5">
+                <label
+                  htmlFor="cj-property"
+                  className="block text-sm font-semibold text-[#1E242E]"
+                >
+                  Property *
+                </label>
+                <select
+                  id="cj-property"
+                  value={selectedPropertyId}
+                  onChange={(e) => handlePropertyChange(e.target.value)}
+                  className={inputClass}
+                >
+                  <option value="">Select Property</option>
+                  {MAINTENANCE_PROPERTIES.map((prop) => (
+                    <option key={prop.propertyId} value={prop.propertyId}>
+                      {prop.propertyName}, {prop.postcode} ({prop.branch})
                     </option>
-                    {selectedProperty?.units.map((u) => (
-                      <option key={u.unitName} value={u.unitName}>
-                        {u.unitName} ({u.floor})
-                      </option>
-                    ))}
-                  </select>
-                  {errors.unitName && (
-                    <p className="text-xs text-red-600">{errors.unitName.message}</p>
-                  )}
-                </div>
+                  ))}
+                </select>
+                {errors.propertyId && (
+                  <p className="text-xs text-red-600">{errors.propertyId.message}</p>
+                )}
               </div>
 
-              {/* Relevant Property & Unit Info Strip (Mandatory Req #1) */}
+              {/* Selected Property Address & Summary Strip */}
               {selectedProperty && (
                 <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 rounded-lg border border-[#E5E7EB] bg-[#F7F8FA] px-3.5 py-2.5 text-xs text-[#252B35]">
                   <span className="inline-flex items-center gap-1.5 font-semibold text-[#102541]">
-                    <Building2 className="h-3.5 w-3.5" aria-hidden="true" />
-                    {selectedProperty.propertyName}
+                    <Building2 className="h-3.5 w-3.5 text-[#B8955C]" aria-hidden="true" />
+                    {selectedProperty.propertyName}, {selectedProperty.postcode}
                   </span>
-                  <span>Postcode: {selectedProperty.postcode}</span>
                   <span>Branch: {selectedProperty.branch}</span>
                   <span>Type: {selectedProperty.propertyType}</span>
-                  {selectedUnitObj && (
-                    <span className="font-medium text-[#102541]">
-                      Selected: {selectedUnitObj.unitName} · {selectedUnitObj.floor} (
-                      {selectedUnitObj.occupancy})
-                    </span>
-                  )}
                 </div>
               )}
 

@@ -65,6 +65,15 @@ import {
   DocumentPreviewDialog,
   type PreviewDocumentData,
 } from "@/features/properties/shared/document-preview-dialog";
+import {
+  PropertyDocumentsSection,
+  type PropertyDocumentsDraftMap,
+} from "@/features/properties/components/property-documents-section";
+import { inferPropertyDocumentSlot } from "@/services/api/canonical-properties-service";
+import {
+  PROPERTY_DOCUMENT_SLOTS,
+  type PropertyDocumentSlot,
+} from "@/types/property-architecture";
 import { triggerMockPdfDownload } from "@/features/properties/shared/download-helper";
 import {
   buildInspectionReviewHref,
@@ -350,6 +359,11 @@ function SingleRentablePropertyView({
 
   // Modal states
   const [editOpen, setEditOpen] = useState(false);
+  const [editStagedDocs, setEditStagedDocs] = useState<PropertyDocumentsDraftMap>({});
+  const [editRemovedSlots, setEditRemovedSlots] = useState<
+    Partial<Record<PropertyDocumentSlot, boolean>>
+  >({});
+  const [isSavingEdit, setIsSavingEdit] = useState(false);
   const [inspectionOpen, setInspectionOpen] = useState(false);
   const [keyOpen, setKeyOpen] = useState(false);
   const [uploadOpen, setUploadOpen] = useState(false);
@@ -595,7 +609,29 @@ function SingleRentablePropertyView({
     };
   };
 
+  const existingSlotDocs: Partial<
+    Record<PropertyDocumentSlot, CanonicalDocumentRecord>
+  > = {};
+  for (const doc of scopedOperational.propertyDocuments) {
+    const slot = inferPropertyDocumentSlot(doc);
+    if (slot && !existingSlotDocs[slot]) {
+      existingSlotDocs[slot] = doc;
+    }
+  }
+
   const handleDownloadCanonicalDocument = (doc: CanonicalDocumentRecord) => {
+    if (doc.previewUrl) {
+      const link = document.createElement("a");
+      link.href = doc.previewUrl;
+      link.download = doc.name;
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      toast.success(`Downloaded ${doc.name}`);
+      return;
+    }
     triggerMockPdfDownload(doc.name, doc.name, [
       `Property: ${property.code} — ${property.title}`,
       `Category: ${doc.category}`,
@@ -729,25 +765,62 @@ function SingleRentablePropertyView({
 
   const handleSaveEdit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!canEditProperty) return;
-    const updated = await canonicalPropertiesService.updateProperty(property.id, {
-      unitLabel: editForm.unitLabel.trim() || null,
-      addressLine1: editForm.addressLine1.trim(),
-      city: editForm.city.trim(),
-      postcode: editForm.postcode.trim(),
-      uprn: editForm.uprn.trim() || null,
-      floor: editForm.floor.trim() || null,
-      roomLayout: editForm.roomLayout.trim() || null,
-      bedrooms: editForm.bedrooms.trim() === "" ? null : Number(editForm.bedrooms),
-      bathrooms: editForm.bathrooms.trim() === "" ? null : Number(editForm.bathrooms),
-      area: editForm.area.trim() || null,
-      targetRent: editForm.targetRent.trim() === "" ? null : Number(editForm.targetRent),
-      note: editForm.note.trim() || null,
-    });
-    setProperty(updated);
-    setRefreshTick((t) => t + 1);
-    setEditOpen(false);
-    toast.success(`${updated.code} updated (Frontend session preview)`);
+    if (!canEditProperty || isSavingEdit) return;
+    setIsSavingEdit(true);
+    try {
+      const updated = await canonicalPropertiesService.updateProperty(property.id, {
+        unitLabel: editForm.unitLabel.trim() || null,
+        addressLine1: editForm.addressLine1.trim(),
+        city: editForm.city.trim(),
+        postcode: editForm.postcode.trim(),
+        uprn: editForm.uprn.trim() || null,
+        floor: editForm.floor.trim() || null,
+        roomLayout: editForm.roomLayout.trim() || null,
+        bedrooms: editForm.bedrooms.trim() === "" ? null : Number(editForm.bedrooms),
+        bathrooms: editForm.bathrooms.trim() === "" ? null : Number(editForm.bathrooms),
+        area: editForm.area.trim() || null,
+        targetRent: editForm.targetRent.trim() === "" ? null : Number(editForm.targetRent),
+        note: editForm.note.trim() || null,
+      });
+
+      let docChanges = 0;
+      if (canWriteFiles) {
+        for (const slot of PROPERTY_DOCUMENT_SLOTS) {
+          const staged = editStagedDocs[slot];
+          const existing = existingSlotDocs[slot];
+          if (staged) {
+            await canonicalPropertiesService.upsertPropertySlotDocument(property.id, slot, {
+              name: staged.file.name,
+              category: "Compliance Certificate",
+              documentSlot: slot,
+              fileSize: staged.fileSize,
+              fileType: staged.fileType,
+              previewUrl: staged.previewUrl,
+              file: staged.file,
+            });
+            docChanges += 1;
+          } else if (editRemovedSlots[slot] && existing) {
+            await canonicalPropertiesService.removePropertyDocument(property.id, existing.id);
+            docChanges += 1;
+          }
+        }
+      }
+
+      setProperty(updated);
+      setEditStagedDocs({});
+      setEditRemovedSlots({});
+      setRefreshTick((t) => t + 1);
+      setEditOpen(false);
+      const docNote =
+        docChanges > 0
+          ? ` and updated ${docChanges} document${docChanges > 1 ? "s" : ""}`
+          : "";
+      toast.success(`${updated.code} updated${docNote} (Frontend session preview)`);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Failed to save property changes.");
+    } finally {
+      setIsSavingEdit(false);
+    }
   };
 
   const handleLogInspection = async (e: React.FormEvent) => {
@@ -3117,8 +3190,17 @@ function SingleRentablePropertyView({
 
       {/* Edit Property Modal (Editable fields only — no derived fields) */}
       {canEditProperty && (
-      <Dialog open={editOpen} onOpenChange={setEditOpen}>
-        <DialogContent className="max-w-lg">
+      <Dialog
+        open={editOpen}
+        onOpenChange={(nextOpen) => {
+          setEditOpen(nextOpen);
+          if (!nextOpen) {
+            setEditStagedDocs({});
+            setEditRemovedSlots({});
+          }
+        }}
+      >
+        <DialogContent className="max-h-[90vh] max-w-2xl overflow-y-auto">
           <DialogHeader>
             <DialogTitle>Edit Property ({property.code})</DialogTitle>
             <DialogDescription>
@@ -3236,12 +3318,52 @@ function SingleRentablePropertyView({
                 onChange={(e) => setEditForm((f) => ({ ...f, note: e.target.value }))}
               />
             </div>
+
+            <PropertyDocumentsSection
+              mode="edit"
+              stagedFiles={editStagedDocs}
+              existingBySlot={existingSlotDocs}
+              removedSlots={editRemovedSlots}
+              canUpload={canWriteFiles}
+              canRemove={canWriteFiles}
+              onSelectFile={(slot, staged) => {
+                setEditStagedDocs((prev) => ({ ...prev, [slot]: staged }));
+                setEditRemovedSlots((prev) => ({ ...prev, [slot]: false }));
+              }}
+              onClearStagedFile={(slot) => {
+                setEditStagedDocs((prev) => {
+                  const next = { ...prev };
+                  delete next[slot];
+                  return next;
+                });
+              }}
+              onMarkRemoveExisting={(slot) => {
+                setEditRemovedSlots((prev) => ({ ...prev, [slot]: true }));
+              }}
+              onUndoRemoveExisting={(slot) => {
+                setEditRemovedSlots((prev) => ({ ...prev, [slot]: false }));
+              }}
+              onViewExisting={(doc) => {
+                if (doc.previewUrl) {
+                  window.open(doc.previewUrl, "_blank", "noopener,noreferrer");
+                  return;
+                }
+                setPreviewDocument(buildDocumentPreviewPayload(doc));
+              }}
+              onDownloadExisting={handleDownloadCanonicalDocument}
+            />
+
             <DialogFooter>
-              <Button type="button" variant="outline" onClick={() => setEditOpen(false)}>
+              <Button
+                type="button"
+                variant="outline"
+                disabled={isSavingEdit}
+                onClick={() => setEditOpen(false)}
+              >
                 Cancel
               </Button>
-              <Button type="submit" variant="gold">
-                Save Changes
+              <Button type="submit" variant="gold" disabled={isSavingEdit}>
+                {isSavingEdit ? "Saving..." : "Save Changes"}
               </Button>
             </DialogFooter>
           </form>

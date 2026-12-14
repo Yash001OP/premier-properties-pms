@@ -1,9 +1,11 @@
 "use client";
 
 import React, { useMemo, useState } from "react";
+import Link from "next/link";
 import {
   CloudUpload,
   Download,
+  ExternalLink,
   Eye,
   FileText,
   Search,
@@ -22,12 +24,22 @@ import {
 } from "@/components/ui/dialog";
 import { EmptyState } from "@/components/shared/state-views";
 import { PermissionGate } from "@/components/shared/permission-gate";
+import { usePermissions } from "@/hooks/use-permissions";
 import {
   DocumentPreviewDialog,
   type PreviewDocumentData,
 } from "@/features/properties/shared/document-preview-dialog";
 import { triggerMockPdfDownload } from "@/features/properties/shared/download-helper";
 import { useTenantsStore } from "@/features/tenants/context/tenants-store-context";
+import { useLandlordsStore } from "@/features/landlords/context/landlords-store-context";
+import { VerificationDocumentsSection } from "@/features/landlords/components/verification-documents-section";
+import {
+  PRIVATE_TENANCY_VERIFICATION_SLOTS,
+  findLandlordForProperty,
+  inferLandlordVerificationSlot,
+  type LandlordDocumentRecord,
+  type LandlordVerificationDocSlot,
+} from "@/features/landlords/data/landlords-module-data";
 import type {
   TenantDocumentCategory,
   TenantDocumentRecord,
@@ -53,7 +65,14 @@ const ACCEPTED_EXTS = [".pdf", ".jpg", ".jpeg", ".png"];
 const MAX_BYTES = 10 * 1024 * 1024;
 
 export function TenantDocumentsView({ tenantId }: { tenantId: string }) {
+  const { can } = usePermissions();
+  const canManagePrivateChecks = can("tenants:write") && can("files:write");
   const { getTenantById, uploadTenantDocument } = useTenantsStore();
+  const {
+    landlords,
+    upsertVerificationDocument,
+    removeLandlordDocument,
+  } = useLandlordsStore();
   const tenant = getTenantById(tenantId);
 
   const [activePill, setActivePill] = useState<DocumentPillCategory>("All Documents");
@@ -79,6 +98,10 @@ export function TenantDocumentsView({ tenantId }: { tenantId: string }) {
       if (activePill !== "All Documents") {
         if (activePill === "ID & Supporting") {
           if (doc.category !== "ID & Supporting" && doc.category !== "Supporting") {
+            return false;
+          }
+        } else if (activePill === "Tenancy") {
+          if (doc.category !== "Tenancy" && doc.category !== "Tenancy Agreement") {
             return false;
           }
         } else if (doc.category !== activePill) {
@@ -107,7 +130,77 @@ export function TenantDocumentsView({ tenantId }: { tenantId: string }) {
 
   if (!tenant) return null;
 
+  const isPrivateTenancy = tenant.placement.tenantType === "Private";
+  const linkedLandlord = isPrivateTenancy
+    ? (tenant.placement.linkedLandlordId
+        ? landlords.find((l) => l.id === tenant.placement.linkedLandlordId)
+        : undefined) ??
+      findLandlordForProperty(
+        landlords,
+        tenant.placement.propertyId,
+        tenant.placement.propertyName
+      ) ??
+      landlords[0]
+    : undefined;
+
+  const privateCheckDocsBySlot: Partial<
+    Record<LandlordVerificationDocSlot, LandlordDocumentRecord>
+  > = {};
+  if (linkedLandlord) {
+    for (const doc of linkedLandlord.documents) {
+      const slot = inferLandlordVerificationSlot(doc);
+      if (slot && (slot === "PEP Search" || slot === "Sanctions Search") && !privateCheckDocsBySlot[slot]) {
+        privateCheckDocsBySlot[slot] = doc;
+      }
+    }
+  }
+
+  const handleViewLandlordCheck = (doc: LandlordDocumentRecord) => {
+    if (doc.previewUrl) {
+      window.open(doc.previewUrl, "_blank", "noopener,noreferrer");
+      return;
+    }
+    setPreviewDoc({
+      name: doc.name,
+      category: doc.category,
+      fileSize: doc.fileSize,
+      subtitle: `${linkedLandlord?.profile.fullName ?? "Landlord"} · ${tenant.tenantCode}`,
+      metadata: [
+        { label: "Document Name", value: doc.name },
+        { label: "Category", value: doc.category },
+        { label: "Linked Landlord", value: linkedLandlord?.profile.fullName ?? "—" },
+        { label: "Uploaded Date", value: doc.uploadedDate },
+      ],
+    });
+  };
+
+  const handleDownloadLandlordCheck = (doc: LandlordDocumentRecord) => {
+    if (doc.previewUrl) {
+      const link = document.createElement("a");
+      link.href = doc.previewUrl;
+      link.download = doc.name;
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      toast.success(`Downloaded ${doc.name}`);
+      return;
+    }
+    triggerMockPdfDownload(doc.name, doc.name, [
+      `Landlord: ${linkedLandlord?.profile.fullName ?? "Landlord"}`,
+      `Tenancy: ${tenant.profile.fullName} (${tenant.tenantCode})`,
+      `Category: ${doc.category}`,
+      `Uploaded Date: ${doc.uploadedDate}`,
+    ]);
+    toast.success(`Downloaded ${doc.name} (Mock preview)`);
+  };
+
   const handleOpenPreview = (doc: TenantDocumentRecord) => {
+    if (doc.previewUrl) {
+      window.open(doc.previewUrl, "_blank", "noopener,noreferrer");
+      return;
+    }
     setPreviewDoc({
       name: doc.name,
       category: doc.category,
@@ -124,6 +217,18 @@ export function TenantDocumentsView({ tenantId }: { tenantId: string }) {
   };
 
   const handleDownloadDoc = (doc: TenantDocumentRecord) => {
+    if (doc.previewUrl) {
+      const link = document.createElement("a");
+      link.href = doc.previewUrl;
+      link.download = doc.name;
+      link.target = "_blank";
+      link.rel = "noopener noreferrer";
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      toast.success(`Downloaded ${doc.name}`);
+      return;
+    }
     triggerMockPdfDownload(doc.name, doc.name, [
       `Tenant: ${tenant.profile.fullName} (${tenant.tenantCode})`,
       `Category: ${doc.category}`,
@@ -176,7 +281,60 @@ export function TenantDocumentsView({ tenantId }: { tenantId: string }) {
   };
 
   return (
-    <div className="rounded-xl border border-[#E5E0D8] bg-white p-6 shadow-xs space-y-5">
+    <div className="space-y-5">
+      {isPrivateTenancy && linkedLandlord && (
+        <VerificationDocumentsSection
+          title="Private Tenancy Verification Checks (PEP & Sanctions)"
+          subtitle="Shared with the linked landlord record to avoid duplicate verification files."
+          slots={PRIVATE_TENANCY_VERIFICATION_SLOTS}
+          mode="edit"
+          stagedFiles={{}}
+          existingBySlot={privateCheckDocsBySlot}
+          canUpload={canManagePrivateChecks}
+          canRemove={canManagePrivateChecks}
+          onSelectFile={(slot, staged) => {
+            upsertVerificationDocument(linkedLandlord.id, {
+              slot,
+              name: staged.file.name,
+              fileSize: staged.fileSize,
+              previewUrl: staged.previewUrl,
+              file: staged.file,
+              linkedTenancyId: tenant.id,
+              notes: `Uploaded from Private Tenancy ${tenant.tenantCode}`,
+            });
+            toast.success(`${slot} saved to ${linkedLandlord.profile.fullName} & ${tenant.tenantCode}`);
+          }}
+          onClearStagedFile={() => {}}
+          onMarkRemoveExisting={(slot) => {
+            const existing = privateCheckDocsBySlot[slot];
+            if (existing) {
+              removeLandlordDocument(linkedLandlord.id, existing.id);
+              toast.success(`${slot} removed`);
+            }
+          }}
+          onViewExisting={handleViewLandlordCheck}
+          onDownloadExisting={handleDownloadLandlordCheck}
+          headerExtra={
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#E5E0D8] bg-[#FAF8F4] px-3.5 py-2 text-xs">
+              <span className="text-[#4B5563]">
+                Associated Landlord:{" "}
+                <strong className="text-[#102541]">
+                  {linkedLandlord.profile.fullName} ({linkedLandlord.landlordCode})
+                </strong>
+              </span>
+              <Link
+                href={`/landlords/${linkedLandlord.id}`}
+                className="inline-flex items-center gap-1 font-semibold text-[#102541] underline decoration-[#B8955C] underline-offset-2 hover:text-[#B8955C]"
+              >
+                Open Landlord Record
+                <ExternalLink className="h-3 w-3" aria-hidden="true" />
+              </Link>
+            </div>
+          }
+        />
+      )}
+
+      <div className="rounded-xl border border-[#E5E0D8] bg-white p-6 shadow-xs space-y-5">
       {/* Header Row */}
       <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
         <div>
@@ -430,6 +588,7 @@ export function TenantDocumentsView({ tenantId }: { tenantId: string }) {
           </form>
         </DialogContent>
       </Dialog>
+      </div>
     </div>
   );
 }

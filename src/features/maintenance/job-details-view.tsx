@@ -342,8 +342,12 @@ export function JobDetailsView({ jobId }: { jobId: string }) {
             <PriorityBadge priority={job.priority} />
             <span className="h-4 w-px bg-[#C9C1B4]" aria-hidden="true" />
             <span className="text-[#252B35]">{job.propertyName}</span>
-            <span className="h-4 w-px bg-[#C9C1B4]" aria-hidden="true" />
-            <span className="text-[#252B35]">{job.unitName}</span>
+            {job.unitName && (
+              <>
+                <span className="h-4 w-px bg-[#C9C1B4]" aria-hidden="true" />
+                <span className="text-[#252B35]">{job.unitName}</span>
+              </>
+            )}
           </div>
         </div>
 
@@ -686,7 +690,7 @@ export function JobDetailsView({ jobId }: { jobId: string }) {
                           `Contractor Invoice ${job.invoice.invoiceNumber}`,
                           [
                             `Ticket ID: ${job.ticketId}`,
-                            `Property: ${job.propertyName} / ${job.unitName}`,
+                            `Property: ${job.unitName ? `${job.propertyName} / ${job.unitName}` : job.propertyName}`,
                             `Invoice Date: ${job.invoice.invoiceDate}`,
                             `Estimated Cost: ${formatCurrencyGbp(job.estimatedCost)}`,
                             `Final Invoice Amount: ${formatCurrencyGbp(job.invoice.finalAmount)}`,
@@ -769,7 +773,7 @@ export function JobDetailsView({ jobId }: { jobId: string }) {
                   </SafePropertyLink>
                 </dd>
               </div>
-              <DetailRow label="Unit" value={job.unitName} />
+              {job.unitName && <DetailRow label="Unit" value={job.unitName} />}
               <DetailRow label="Branch" value={job.branch} />
               <DetailRow
                 label="Assigned To"
