@@ -432,12 +432,28 @@ export const mockAdapter = {
       await delay();
       return filterByBranch(state.payouts, branchId);
     },
-    async updatePayoutStatus(id: string, status: LandlordPayout["status"]): Promise<LandlordPayout> {
+    async updatePayoutStatus(
+      id: string,
+      status: LandlordPayout["status"],
+      expectedVersion?: number
+    ): Promise<LandlordPayout> {
       await delay(140);
       let updated: LandlordPayout | null = null;
       state.payouts = state.payouts.map((p) => {
         if (p.id !== id) return p;
-        updated = { ...p, status };
+        if (expectedVersion !== undefined && p.version !== expectedVersion) {
+          throw Object.assign(new Error("Payout was modified by another user; refresh and retry."), {
+            status: 409,
+          });
+        }
+        updated = {
+          ...p,
+          status,
+          version: p.version + 1,
+          updatedAt: new Date().toISOString(),
+          approvedByUserId:
+            status === "Processing" || status === "Paid" ? "usr-01" : p.approvedByUserId,
+        };
         return updated;
       });
       if (!updated) throw new Error("Payout not found");
@@ -453,11 +469,34 @@ export const mockAdapter = {
       await delay(160);
       const created: ExpenseRecord = {
         ...input,
+        maintenanceJobId: input.maintenanceJobId ?? null,
+        status: "Pending Approval",
+        updatedAt: new Date().toISOString(),
         id: `exp-${Date.now()}`,
         reference: `EXP-${3101 + state.expenses.length}`,
       };
       state.expenses = [created, ...state.expenses];
       return created;
+    },
+    async updateExpenseStatus(
+      id: string,
+      status: ExpenseRecord["status"],
+      expectedUpdatedAt?: string
+    ): Promise<ExpenseRecord> {
+      await delay(140);
+      let updated: ExpenseRecord | null = null;
+      state.expenses = state.expenses.map((e) => {
+        if (e.id !== id) return e;
+        if (expectedUpdatedAt && e.updatedAt !== expectedUpdatedAt) {
+          throw Object.assign(new Error("Expense was modified by another user; refresh and retry."), {
+            status: 409,
+          });
+        }
+        updated = { ...e, status, updatedAt: new Date().toISOString() };
+        return updated;
+      });
+      if (!updated) throw new Error("Expense not found");
+      return updated;
     },
     async listContractors(): Promise<Contractor[]> {
       await delay();

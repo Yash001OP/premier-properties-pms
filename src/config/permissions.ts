@@ -27,6 +27,7 @@ export const ALL_PERMISSIONS: { key: Permission; module: string; label: string }
   { key: "compliance:write", module: "Compliance", label: "Manage Certificates & Renewals" },
   { key: "finance:view", module: "Finance", label: "View Finance, Income & Payouts" },
   { key: "finance:write", module: "Finance", label: "Manage Payments, Payouts & Expenses" },
+  { key: "finance:approve_payouts", module: "Finance", label: "Approve Landlord Payouts" },
   { key: "reports:view", module: "Reports", label: "View Reports" },
   { key: "reports:export", module: "Reports", label: "Export Reports" },
   { key: "files:view", module: "Files", label: "View Files & Templates" },

@@ -589,7 +589,8 @@ model User {
   createdProperties        Property[]              @relation("PropertyCreator")
   keyMovementsReceived     KeyMovementLog[]        @relation("KeyReceivedBy")
   paymentsRecorded         Payment[]
-  payoutsApproved          LandlordPayout[]
+  payoutsPrepared          LandlordPayout[]        @relation("PayoutPreparedBy")
+  payoutsApproved          LandlordPayout[]        @relation("PayoutApprovedBy")
   expensesCreated          Expense[]
   ledgerTxCreated          FinancialTransaction[]
   assignedMaintenanceJobs  MaintenanceJob[]        @relation("MaintenanceAssignee")
@@ -1230,6 +1231,8 @@ model LandlordPayout {
   netAmount        Decimal      @map("net_amount") @db.Decimal(12, 2)
   scheduledDate    DateTime     @map("scheduled_date") @db.Date
   status           PayoutStatus @default(SCHEDULED)
+  version          Int          @default(1)
+  preparedByUserId String?      @map("prepared_by_user_id") @db.Uuid
   approvedByUserId String?      @map("approved_by_user_id") @db.Uuid
   approvedAt       DateTime?    @map("approved_at") @db.Timestamptz(6)
   paidAt           DateTime?    @map("paid_at") @db.Timestamptz(6)
@@ -1241,7 +1244,8 @@ model LandlordPayout {
   branch     Branch    @relation(fields: [branchId], references: [id], onDelete: Restrict)
   landlord   Landlord  @relation(fields: [landlordId], references: [id], onDelete: Restrict)
   property   Property? @relation(fields: [propertyId], references: [id], onDelete: SetNull)
-  approvedBy User?     @relation(fields: [approvedByUserId], references: [id], onDelete: SetNull)
+  preparedBy User?     @relation("PayoutPreparedBy", fields: [preparedByUserId], references: [id], onDelete: SetNull)
+  approvedBy User?     @relation("PayoutApprovedBy", fields: [approvedByUserId], references: [id], onDelete: SetNull)
 
   @@unique([companyId, reference])
   @@index([branchId, status, scheduledDate])

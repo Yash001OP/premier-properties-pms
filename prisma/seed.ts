@@ -142,7 +142,6 @@ async function main() {
   // 3. Permissions & Roles
   const extraPermissions = [
     { key: "maintenance:approve", module: "Maintenance", label: "Approve Maintenance Quotes & Sign-Offs" },
-    { key: "finance:approve_payouts", module: "Finance", label: "Approve Landlord Payouts" },
     { key: "documents:confidential", module: "Files", label: "Access Confidential Documents & Audit Logs" },
     { key: "audit:view", module: "Administration", label: "View System Audit Logs" },
   ];
@@ -190,7 +189,7 @@ async function main() {
     } else if (roleCode === "compliance_officer") {
       rolePerms.push("documents:confidential");
     } else if (roleCode === "finance_accountant") {
-      rolePerms.push("finance:approve_payouts", "documents:confidential");
+      rolePerms.push("documents:confidential");
     }
 
     for (const permCode of rolePerms) {
@@ -891,7 +890,13 @@ async function main() {
 
   await prisma.landlordPayout.upsert({
     where: { companyId_reference: { companyId: COMPANY_ID, reference: "PAY-2026-12-01" } },
-    update: {},
+    update: {
+      version: 1,
+      preparedByUserId: USER_IDS.finance,
+      status: PayoutStatus.SCHEDULED,
+      approvedByUserId: null,
+      approvedAt: null,
+    },
     create: {
       companyId: COMPANY_ID,
       branchId: BRANCH_IDS.east,
@@ -907,6 +912,8 @@ async function main() {
       netAmount: 1894.2,
       scheduledDate: new Date("2026-12-28"),
       status: PayoutStatus.SCHEDULED,
+      version: 1,
+      preparedByUserId: USER_IDS.finance,
     },
   });
 

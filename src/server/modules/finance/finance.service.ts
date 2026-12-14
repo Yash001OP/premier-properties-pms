@@ -27,6 +27,10 @@ import {
   NotFoundError,
 } from "@/server/http/errors";
 import { formatDateOnly, formatNullableDateOnly, toNumber } from "@/server/modules/common/mappers";
+import {
+  assertCanApprovePayout,
+  assertPayoutVersionMatch,
+} from "@/server/modules/finance/payout-rules";
 import type {
   ExpenseRecord,
   LandlordPayout,
@@ -100,7 +104,13 @@ export const recordSingleInvoicePaymentSchema = z.object({
 
 export const updatePayoutStatusSchema = z.object({
   status: z.enum(["Scheduled", "Processing", "Paid", "On Hold"]),
+  expectedVersion: z.coerce.number().int().positive().optional(),
   expectedUpdatedAt: z.string().optional(),
+  notes: z.string().trim().max(500).optional(),
+});
+
+export const approvePayoutSchema = z.object({
+  expectedVersion: z.coerce.number().int().positive(),
   notes: z.string().trim().max(500).optional(),
 });
 
@@ -121,10 +131,27 @@ export const createExpenseSchema = z.object({
   date: z.string(),
   amount: z.coerce.number().positive(),
   rechargeableToLandlord: z.boolean().default(false),
-  status: z
-    .enum(["Approved", "Pending Approval", "Paid", "Rejected"])
-    .default("Pending Approval"),
   description: z.string().trim().min(2).max(500),
+});
+
+export const updateExpenseStatusSchema = z.object({
+  status: z.enum(["Approved", "Pending Approval", "Paid", "Rejected"]),
+  expectedUpdatedAt: z.string().optional(),
+  notes: z.string().trim().max(500).optional(),
+});
+
+export const createPayoutSchema = z.object({
+  landlordId: z.string().uuid(),
+  propertyId: z.string().uuid().optional().nullable(),
+  branchId: z.string().uuid(),
+  period: z.string().trim().min(2).max(80),
+  periodStart: z.string(),
+  periodEnd: z.string(),
+  grossRent: z.coerce.number().positive(),
+  managementFee: z.coerce.number().min(0),
+  maintenanceDeductions: z.coerce.number().min(0).default(0),
+  scheduledDate: z.string(),
+  notes: z.string().trim().max(500).optional().nullable(),
 });
 
 // ============================================================================
@@ -198,6 +225,50 @@ function unmapExpenseStatus(val: ExpenseStatus): ExpenseRecord["status"] {
   if (val === ExpenseStatus.PAID) return "Paid";
   if (val === ExpenseStatus.REJECTED) return "Rejected";
   return "Pending Approval";
+}
+
+function mapPayoutDto(
+  p: Prisma.LandlordPayoutGetPayload<{ include: { landlord: true } }>
+): LandlordPayout {
+  return {
+    id: p.id,
+    reference: p.reference,
+    landlordId: p.landlordId,
+    landlordName: p.landlord.name,
+    branchId: p.branchId,
+    period: p.period,
+    grossRent: toNumber(p.grossAmount),
+    managementFee: toNumber(p.managementFee),
+    maintenanceDeductions: toNumber(p.deductions),
+    netPayout: toNumber(p.netAmount),
+    scheduledDate: formatDateOnly(p.scheduledDate),
+    status: unmapPayoutStatus(p.status),
+    version: p.version,
+    updatedAt: p.updatedAt.toISOString(),
+    preparedByUserId: p.preparedByUserId,
+    approvedByUserId: p.approvedByUserId,
+  };
+}
+
+function mapExpenseDto(
+  e: Prisma.ExpenseGetPayload<{ include: { property: true } }>
+): ExpenseRecord {
+  return {
+    id: e.id,
+    reference: e.reference,
+    propertyId: e.propertyId ?? "",
+    propertyTitle: e.property?.title ?? "Portfolio / General",
+    maintenanceJobId: e.maintenanceJobId,
+    branchId: e.branchId,
+    category: unmapExpenseCategory(e.category),
+    vendorName: e.vendorName,
+    date: formatDateOnly(e.incurredAt),
+    amount: toNumber(e.amount),
+    rechargeableToLandlord: e.rechargeableToLandlord,
+    status: unmapExpenseStatus(e.status),
+    description: e.description,
+    updatedAt: e.updatedAt.toISOString(),
+  };
 }
 
 type InvoiceWithRelations = Prisma.InvoiceGetPayload<{
@@ -629,20 +700,108 @@ export async function listLandlordPayouts(
     orderBy: { scheduledDate: "desc" },
   });
 
-  return rows.map((p) => ({
-    id: p.id,
-    reference: p.reference,
-    landlordId: p.landlordId,
-    landlordName: p.landlord.name,
-    branchId: p.branchId,
-    period: p.period,
-    grossRent: toNumber(p.grossAmount),
-    managementFee: toNumber(p.managementFee),
-    maintenanceDeductions: toNumber(p.deductions),
-    netPayout: toNumber(p.netAmount),
-    scheduledDate: formatDateOnly(p.scheduledDate),
-    status: unmapPayoutStatus(p.status),
-  }));
+  return rows.map(mapPayoutDto);
+}
+
+export async function createLandlordPayout(
+  ctx: AuthContext,
+  input: z.infer<typeof createPayoutSchema>,
+  requestId: string
+): Promise<LandlordPayout> {
+  assertPermission(ctx, "finance:write");
+  assertBranchAccess(ctx, input.branchId);
+
+  const landlord = await prisma.landlord.findFirst({
+    where: { id: input.landlordId, companyId: ctx.companyId, deletedAt: null },
+  });
+  if (!landlord) throw new NotFoundError("Landlord");
+
+  if (input.propertyId) {
+    const property = await prisma.property.findFirst({
+      where: { id: input.propertyId, companyId: ctx.companyId, deletedAt: null },
+    });
+    if (!property) throw new NotFoundError("Property");
+    if (property.branchId !== input.branchId) {
+      throw new BusinessRuleError("Property must belong to the payout branch");
+    }
+  }
+
+  const netPayout = roundMoney(
+    input.grossRent - input.managementFee - input.maintenanceDeductions
+  );
+  if (netPayout < 0) {
+    throw new BusinessRuleError("Net payout cannot be negative");
+  }
+
+  const count = await prisma.landlordPayout.count({ where: { companyId: ctx.companyId } });
+  const reference = `PAY-${new Date().getFullYear()}-${String(count + 1).padStart(2, "0")}`;
+
+  const created = await withTransaction(async (tx) => {
+    const p = await tx.landlordPayout.create({
+      data: {
+        companyId: ctx.companyId,
+        branchId: input.branchId,
+        landlordId: input.landlordId,
+        propertyId: input.propertyId ?? null,
+        reference,
+        period: input.period,
+        periodStart: new Date(input.periodStart),
+        periodEnd: new Date(input.periodEnd),
+        grossAmount: input.grossRent,
+        managementFee: input.managementFee,
+        deductions: input.maintenanceDeductions,
+        netAmount: netPayout,
+        scheduledDate: new Date(input.scheduledDate),
+        status: PayoutStatus.SCHEDULED,
+        version: 1,
+        preparedByUserId: ctx.userId,
+        notes: input.notes ?? null,
+      },
+      include: { landlord: true },
+    });
+
+    await recordAuditLog(
+      {
+        companyId: ctx.companyId,
+        branchId: p.branchId,
+        actorUserId: ctx.userId,
+        action: "payout.create",
+        entityType: "LandlordPayout",
+        entityId: p.id,
+        afterJson: {
+          reference: p.reference,
+          netAmount: netPayout,
+          preparedByUserId: ctx.userId,
+        },
+        ip: ctx.ip,
+        userAgent: ctx.userAgent,
+        requestId,
+      },
+      tx
+    );
+
+    return p;
+  });
+
+  return mapPayoutDto(created);
+}
+
+export async function approveLandlordPayout(
+  ctx: AuthContext,
+  id: string,
+  input: z.infer<typeof approvePayoutSchema>,
+  requestId: string
+): Promise<LandlordPayout> {
+  return updatePayoutStatus(
+    ctx,
+    id,
+    {
+      status: "Processing",
+      expectedVersion: input.expectedVersion,
+      notes: input.notes,
+    },
+    requestId
+  );
 }
 
 export async function updatePayoutStatus(
@@ -651,9 +810,11 @@ export async function updatePayoutStatus(
   input: z.infer<typeof updatePayoutStatusSchema>,
   requestId: string
 ): Promise<LandlordPayout> {
-  assertPermission(ctx, "finance:write");
-  if (input.status === "Paid" || input.status === "Processing") {
-    assertPermission(ctx, "finance:approve_payouts");
+  const isApprovalTransition =
+    input.status === "Paid" || input.status === "Processing";
+
+  if (!isApprovalTransition) {
+    assertPermission(ctx, "finance:write");
   }
 
   const existing = await prisma.landlordPayout.findFirst({
@@ -663,7 +824,12 @@ export async function updatePayoutStatus(
   if (!existing) throw new NotFoundError("Landlord payout");
   assertBranchAccess(ctx, existing.branchId);
 
-  if (
+  if (isApprovalTransition) {
+    assertCanApprovePayout(ctx, existing.preparedByUserId);
+    assertPayoutVersionMatch(existing.version, input.expectedVersion);
+  } else if (input.expectedVersion !== undefined) {
+    assertPayoutVersionMatch(existing.version, input.expectedVersion);
+  } else if (
     input.expectedUpdatedAt &&
     existing.updatedAt.toISOString() !== input.expectedUpdatedAt
   ) {
@@ -676,6 +842,7 @@ export async function updatePayoutStatus(
       where: { id },
       data: {
         status: nextStatus,
+        version: { increment: 1 },
         ...(nextStatus === PayoutStatus.PROCESSING || nextStatus === PayoutStatus.PAID
           ? { approvedByUserId: ctx.userId, approvedAt: new Date() }
           : {}),
@@ -707,11 +874,19 @@ export async function updatePayoutStatus(
         companyId: ctx.companyId,
         branchId: p.branchId,
         actorUserId: ctx.userId,
-        action: "payout.status_update",
+        action: isApprovalTransition ? "payout.approve" : "payout.status_update",
         entityType: "LandlordPayout",
         entityId: id,
-        beforeJson: { status: existing.status },
-        afterJson: { status: p.status },
+        beforeJson: {
+          status: existing.status,
+          version: existing.version,
+          approvedByUserId: existing.approvedByUserId,
+        },
+        afterJson: {
+          status: p.status,
+          version: p.version,
+          approvedByUserId: p.approvedByUserId,
+        },
         ip: ctx.ip,
         userAgent: ctx.userAgent,
         requestId,
@@ -722,20 +897,11 @@ export async function updatePayoutStatus(
     return p;
   });
 
-  return {
-    id: updated.id,
-    reference: updated.reference,
-    landlordId: updated.landlordId,
-    landlordName: updated.landlord.name,
-    branchId: updated.branchId,
-    period: updated.period,
-    grossRent: toNumber(updated.grossAmount),
-    managementFee: toNumber(updated.managementFee),
-    maintenanceDeductions: toNumber(updated.deductions),
-    netPayout: toNumber(updated.netAmount),
-    scheduledDate: formatDateOnly(updated.scheduledDate),
-    status: unmapPayoutStatus(updated.status),
-  };
+  return mapPayoutDto(updated);
+}
+
+function roundMoney(value: number): number {
+  return Math.round(value * 100) / 100;
 }
 
 export async function listExpenses(
@@ -754,20 +920,44 @@ export async function listExpenses(
     orderBy: { incurredAt: "desc" },
   });
 
-  return rows.map((e) => ({
-    id: e.id,
-    reference: e.reference,
-    propertyId: e.propertyId ?? "",
-    propertyTitle: e.property?.title ?? "Portfolio / General",
-    branchId: e.branchId,
-    category: unmapExpenseCategory(e.category),
-    vendorName: e.vendorName,
-    date: formatDateOnly(e.incurredAt),
-    amount: toNumber(e.amount),
-    rechargeableToLandlord: e.rechargeableToLandlord,
-    status: unmapExpenseStatus(e.status),
-    description: e.description,
-  }));
+  return rows.map(mapExpenseDto);
+}
+
+async function resolveExpenseLinks(
+  ctx: AuthContext,
+  branchId: string,
+  propertyId?: string | null,
+  maintenanceJobId?: string | null
+) {
+  let resolvedPropertyId = propertyId ?? null;
+
+  if (propertyId) {
+    const property = await prisma.property.findFirst({
+      where: { id: propertyId, companyId: ctx.companyId, deletedAt: null },
+    });
+    if (!property) throw new NotFoundError("Property");
+    if (property.branchId !== branchId) {
+      throw new BusinessRuleError("Property must belong to the expense branch");
+    }
+  }
+
+  if (maintenanceJobId) {
+    const job = await prisma.maintenanceJob.findFirst({
+      where: { id: maintenanceJobId, companyId: ctx.companyId },
+    });
+    if (!job) throw new NotFoundError("Maintenance job");
+    if (job.branchId !== branchId) {
+      throw new BusinessRuleError("Maintenance job must belong to the expense branch");
+    }
+    if (resolvedPropertyId && job.propertyId !== resolvedPropertyId) {
+      throw new BusinessRuleError("Maintenance job must belong to the linked property");
+    }
+    if (!resolvedPropertyId) {
+      resolvedPropertyId = job.propertyId;
+    }
+  }
+
+  return { propertyId: resolvedPropertyId, maintenanceJobId: maintenanceJobId ?? null };
 }
 
 export async function createExpense(
@@ -778,6 +968,13 @@ export async function createExpense(
   assertPermission(ctx, "finance:write");
   assertBranchAccess(ctx, input.branchId);
 
+  const links = await resolveExpenseLinks(
+    ctx,
+    input.branchId,
+    input.propertyId,
+    input.maintenanceJobId
+  );
+
   const count = await prisma.expense.count({ where: { companyId: ctx.companyId } });
   const reference = `EXP-${3101 + count}`;
 
@@ -786,8 +983,8 @@ export async function createExpense(
       data: {
         companyId: ctx.companyId,
         branchId: input.branchId,
-        propertyId: input.propertyId ?? null,
-        maintenanceJobId: input.maintenanceJobId ?? null,
+        propertyId: links.propertyId,
+        maintenanceJobId: links.maintenanceJobId,
         contractorId: input.contractorId ?? null,
         reference,
         category: mapExpenseCategory(input.category),
@@ -796,7 +993,7 @@ export async function createExpense(
         amount: input.amount,
         currency: "GBP",
         rechargeableToLandlord: input.rechargeableToLandlord,
-        status: mapExpenseStatus(input.status),
+        status: ExpenseStatus.PENDING_APPROVAL,
         description: input.description,
         createdByUserId: ctx.userId,
       },
@@ -826,7 +1023,12 @@ export async function createExpense(
         action: "expense.create",
         entityType: "Expense",
         entityId: exp.id,
-        afterJson: { reference: exp.reference, amount: input.amount },
+        afterJson: {
+          reference: exp.reference,
+          amount: input.amount,
+          propertyId: exp.propertyId,
+          maintenanceJobId: exp.maintenanceJobId,
+        },
         ip: ctx.ip,
         userAgent: ctx.userAgent,
         requestId,
@@ -837,20 +1039,69 @@ export async function createExpense(
     return exp;
   });
 
-  return {
-    id: created.id,
-    reference: created.reference,
-    propertyId: created.propertyId ?? "",
-    propertyTitle: created.property?.title ?? "Portfolio / General",
-    branchId: created.branchId,
-    category: unmapExpenseCategory(created.category),
-    vendorName: created.vendorName,
-    date: formatDateOnly(created.incurredAt),
-    amount: toNumber(created.amount),
-    rechargeableToLandlord: created.rechargeableToLandlord,
-    status: unmapExpenseStatus(created.status),
-    description: created.description,
-  };
+  return mapExpenseDto(created);
+}
+
+export async function updateExpenseStatus(
+  ctx: AuthContext,
+  id: string,
+  input: z.infer<typeof updateExpenseStatusSchema>,
+  requestId: string
+): Promise<ExpenseRecord> {
+  assertPermission(ctx, "finance:write");
+
+  const existing = await prisma.expense.findFirst({
+    where: { id, companyId: ctx.companyId },
+    include: { property: true },
+  });
+  if (!existing) throw new NotFoundError("Expense");
+  assertBranchAccess(ctx, existing.branchId);
+
+  if (
+    input.expectedUpdatedAt &&
+    existing.updatedAt.toISOString() !== input.expectedUpdatedAt
+  ) {
+    throw new ConflictError("Expense was modified by another user; refresh and retry.");
+  }
+
+  const nextStatus = mapExpenseStatus(input.status);
+  const updated = await withTransaction(async (tx) => {
+    const exp = await tx.expense.update({
+      where: { id },
+      data: { status: nextStatus },
+      include: { property: true },
+    });
+
+    await recordAuditLog(
+      {
+        companyId: ctx.companyId,
+        branchId: exp.branchId,
+        actorUserId: ctx.userId,
+        action: "expense.status_update",
+        entityType: "Expense",
+        entityId: id,
+        beforeJson: {
+          status: existing.status,
+          propertyId: existing.propertyId,
+          maintenanceJobId: existing.maintenanceJobId,
+        },
+        afterJson: {
+          status: exp.status,
+          propertyId: exp.propertyId,
+          maintenanceJobId: exp.maintenanceJobId,
+          notes: input.notes ?? null,
+        },
+        ip: ctx.ip,
+        userAgent: ctx.userAgent,
+        requestId,
+      },
+      tx
+    );
+
+    return exp;
+  });
+
+  return mapExpenseDto(updated);
 }
 
 export async function getInvoiceDocumentHtml(ctx: AuthContext, invoiceId: string) {

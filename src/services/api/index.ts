@@ -192,10 +192,24 @@ export const financeService = {
     IS_MOCK_MODE
       ? mockAdapter.finance.listPayouts(branchId)
       : apiRequest<LandlordPayout[]>("/finance/payouts", { params: { branchId } }),
-  updatePayoutStatus: (id: string, status: LandlordPayout["status"]) =>
+  updatePayoutStatus: (
+    id: string,
+    status: LandlordPayout["status"],
+    expectedVersion?: number
+  ) =>
     IS_MOCK_MODE
-      ? mockAdapter.finance.updatePayoutStatus(id, status)
-      : apiRequest<LandlordPayout>(`/finance/payouts/${id}/status`, { method: "PATCH", body: { status } }),
+      ? mockAdapter.finance.updatePayoutStatus(id, status, expectedVersion)
+      : apiRequest<LandlordPayout>(`/finance/payouts/${id}/status`, {
+          method: "PATCH",
+          body: { status, expectedVersion },
+        }),
+  approvePayout: (id: string, expectedVersion: number) =>
+    IS_MOCK_MODE
+      ? mockAdapter.finance.updatePayoutStatus(id, "Processing", expectedVersion)
+      : apiRequest<LandlordPayout>(`/landlord-payouts/${id}/approve`, {
+          method: "POST",
+          body: { expectedVersion },
+        }),
   listExpenses: (branchId?: string, propertyId?: string) =>
     IS_MOCK_MODE
       ? mockAdapter.finance.listExpenses(branchId, propertyId)
@@ -204,6 +218,17 @@ export const financeService = {
     IS_MOCK_MODE
       ? mockAdapter.finance.createExpense(input)
       : apiRequest<ExpenseRecord>("/finance/expenses", { method: "POST", body: input }),
+  updateExpenseStatus: (
+    id: string,
+    status: ExpenseRecord["status"],
+    expectedUpdatedAt?: string
+  ) =>
+    IS_MOCK_MODE
+      ? mockAdapter.finance.updateExpenseStatus(id, status, expectedUpdatedAt)
+      : apiRequest<ExpenseRecord>(`/finance/expenses/${id}/status`, {
+          method: "PATCH",
+          body: { status, expectedUpdatedAt },
+        }),
   listContractors: () =>
     IS_MOCK_MODE
       ? mockAdapter.finance.listContractors()
