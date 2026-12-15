@@ -202,7 +202,7 @@ export function RentIncomeView() {
     setPayError(null);
   };
 
-  const handleRecordPaymentSubmit = (e: React.FormEvent) => {
+  const handleRecordPaymentSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!activeRecord) return;
     setPayError(null);
@@ -212,7 +212,7 @@ export function RentIncomeView() {
       return;
     }
 
-    const result = recordRentPayment(activeRecord.id, {
+    const result = await recordRentPayment(activeRecord.id, {
       amount: parsed,
       paymentDate: payDate,
       method: payMethod,

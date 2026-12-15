@@ -23,11 +23,7 @@ import type {
   Unit,
 } from "@/types/entities";
 
-/**
- * Unified frontend service layer.
- * Presentation components import ONLY from here — never directly from mock data.
- * When NEXT_PUBLIC_USE_MOCK_DATA=false, all calls hit NEXT_PUBLIC_API_BASE_URL.
- */
+
 export const dashboardService = {
   getSummary: (branchId?: string) =>
     IS_MOCK_MODE
@@ -181,12 +177,21 @@ export const financeService = {
     IS_MOCK_MODE
       ? mockAdapter.finance.listRentIncome(branchId, propertyId)
       : apiRequest<RentIncomeRecord[]>("/finance/rent-income", { params: { branchId, propertyId } }),
-  recordPayment: (id: string, amountPaid: number) =>
+  recordPayment: (
+    id: string,
+    amountPaid: number,
+    extras?: { method?: string; externalReference?: string; idempotencyKey?: string }
+  ) =>
     IS_MOCK_MODE
       ? mockAdapter.finance.recordPayment(id, amountPaid)
       : apiRequest<RentIncomeRecord>(`/finance/rent-income/${id}/payments`, {
           method: "POST",
-          body: { amountPaid },
+          body: {
+            amountPaid,
+            method: extras?.method,
+            externalReference: extras?.externalReference,
+            idempotencyKey: extras?.idempotencyKey,
+          },
         }),
   listPayouts: (branchId?: string) =>
     IS_MOCK_MODE
@@ -212,6 +217,71 @@ export const financeService = {
     IS_MOCK_MODE
       ? mockAdapter.finance.createContractor(input)
       : apiRequest<Contractor>("/contractors", { method: "POST", body: input }),
+};
+
+export interface ESignAgreement {
+  id: string;
+  agreementId: string;
+  entityType: string;
+  entityId: string;
+  branchId: string;
+  title: string;
+  status: string;
+  sentAt: string | null;
+  signedAt: string | null;
+}
+
+export const eSignService = {
+  createAgreement: (input: {
+    entityType: "LEASE" | "LANDLORD" | "TENANT";
+    entityId: string;
+    branchId: string;
+    title: string;
+    signers: Array<{
+      email: string;
+      name: string;
+      role?: "SIGNER" | "APPROVER" | "WITNESS";
+      order?: number;
+    }>;
+    transientDocumentId?: string;
+    idempotencyKey?: string;
+  }) =>
+    IS_MOCK_MODE
+      ? Promise.resolve({
+          id: `esig-${Date.now()}`,
+          agreementId: `adobe-mock-${Date.now()}`,
+          entityType: input.entityType,
+          entityId: input.entityId,
+          branchId: input.branchId,
+          title: input.title,
+          status: "OUT_FOR_SIGNATURE",
+          sentAt: new Date().toISOString(),
+          signedAt: null,
+        } satisfies ESignAgreement)
+      : apiRequest<ESignAgreement>("/e-sign/agreements", {
+          method: "POST",
+          body: input,
+        }),
+  getAgreement: (id: string) =>
+    IS_MOCK_MODE
+      ? Promise.reject(new Error("Mock e-sign get is not implemented"))
+      : apiRequest<ESignAgreement>(`/e-sign/agreements/${id}`),
+  completeAgreement: (id: string) =>
+    IS_MOCK_MODE
+      ? Promise.resolve({
+          id,
+          agreementId: id,
+          entityType: "LEASE",
+          entityId: id,
+          branchId: "",
+          title: "Mock",
+          status: "SIGNED",
+          sentAt: new Date().toISOString(),
+          signedAt: new Date().toISOString(),
+        } satisfies ESignAgreement)
+      : apiRequest<ESignAgreement>(`/e-sign/agreements/${id}/complete`, {
+          method: "POST",
+        }),
 };
 
 export const filesService = {

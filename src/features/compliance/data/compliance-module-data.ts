@@ -14,20 +14,20 @@ export interface CertificateDocumentVersion {
   fileType: string;
   fileSize: string;
   certificateType: string;
-  issueDate: string; // YYYY-MM-DD
-  expiryDate: string; // YYYY-MM-DD
-  uploadedDate: string; // YYYY-MM-DD
+  issueDate: string;
+  expiryDate: string;
+  uploadedDate: string;
   uploadedBy: string;
   isCurrent: boolean;
 }
 
 export interface RenewalHistoryEntry {
   id: string;
-  issueDate: string; // YYYY-MM-DD
-  expiryDate: string; // YYYY-MM-DD
+  issueDate: string;
+  expiryDate: string;
   previousDocument: CertificateDocumentVersion;
   updatedBy: string;
-  renewalDate: string; // YYYY-MM-DD
+  renewalDate: string;
 }
 
 export interface ReminderRule {
@@ -65,12 +65,13 @@ export interface ComplianceRecord {
   certificateType: string;
   propertyId: string;
   propertyName: string;
+  branchId?: string;
   branch: ComplianceBranch;
   unitName: string;
   relatedParty: string;
   relatedPartyRole: "Landlord" | "Tenant" | "Council" | "Contractor";
-  issueDate: string; // YYYY-MM-DD
-  expiryDate: string; // YYYY-MM-DD
+  issueDate: string;
+  expiryDate: string;
   currentDocument: CertificateDocumentVersion;
   documents: CertificateDocumentVersion[];
   renewalHistory: RenewalHistoryEntry[];
@@ -159,9 +160,7 @@ export const REMINDER_RECIPIENT_PRESETS = [
   "Tenant",
 ] as const;
 
-/**
- * Compute ISO YYYY-MM-DD string offset by `days` from today's local date.
- */
+
 export function isoDaysFromToday(days: number): string {
   const date = new Date();
   date.setHours(0, 0, 0, 0);
@@ -176,11 +175,7 @@ export function todayIsoDate(): string {
   return isoDaysFromToday(0);
 }
 
-/**
- * Dynamic days remaining calculation (Req #1, #4, #6):
- * Returns integer days between today (local midnight) and expiryDateIso.
- * Negative or 0 means expired/overdue.
- */
+
 export function calculateDaysRemaining(expiryDateIso: string): number {
   const [y, m, d] = expiryDateIso.split("-").map(Number);
   if (!y || !m || !d) return 0;
@@ -192,13 +187,6 @@ export function calculateDaysRemaining(expiryDateIso: string): number {
   return Math.round(diffMs / (1000 * 60 * 60 * 24));
 }
 
-/**
- * Mandatory Expiry Status Logic (Req #4):
- * - Valid:            > 90 days remaining
- * - Upcoming:         31–90 days remaining
- * - Expiring Soon:    1–30 days remaining
- * - Expired / Overdue: <= 0 days remaining
- */
 export function computeExpiryStatus(expiryDateIso: string): ComplianceExpiryStatus {
   const days = calculateDaysRemaining(expiryDateIso);
   if (days <= 0) return "Expired / Overdue";
@@ -425,7 +413,7 @@ export const INITIAL_COMPLIANCE_RECORDS: ComplianceRecord[] = [
     code: "CMP-0102",
     recordType: "Compliance",
     certificateType: "EICR",
-    propertyIdx: 1, // 44 Clemence Road
+    propertyIdx: 1,
     unitName: "Unit 1",
     relatedParty: "James Carter",
     relatedPartyRole: "Landlord",
@@ -450,7 +438,7 @@ export const INITIAL_COMPLIANCE_RECORDS: ComplianceRecord[] = [
     code: "CNT-0103",
     recordType: "Contract",
     certificateType: "Tenant Lease",
-    propertyIdx: 2, // 12 Maple Avenue
+    propertyIdx: 2,
     unitName: "Unit 4",
     relatedParty: "Emily Carter",
     relatedPartyRole: "Tenant",
@@ -475,7 +463,7 @@ export const INITIAL_COMPLIANCE_RECORDS: ComplianceRecord[] = [
     code: "CMP-0104",
     recordType: "Compliance",
     certificateType: "EPC",
-    propertyIdx: 3, // 26 Langley Crescent
+    propertyIdx: 3,
     unitName: "Whole Property",
     relatedParty: "James Carter",
     relatedPartyRole: "Landlord",

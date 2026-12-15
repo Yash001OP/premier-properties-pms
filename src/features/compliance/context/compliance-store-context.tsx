@@ -1,6 +1,13 @@
 "use client";
 
-import React, { createContext, useCallback, useContext, useRef, useState } from "react";
+import React, {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useRef,
+  useState,
+} from "react";
 import {
   COMPLIANCE_PROPERTIES,
   INITIAL_COMPLIANCE_RECORDS,
@@ -13,6 +20,13 @@ import {
   type ComplianceRecordType,
   type ReminderOffsetDays,
 } from "@/features/compliance/data/compliance-module-data";
+import {
+  mapApiComplianceItemToRecord,
+  mapUiCertificateTypeToApi,
+} from "@/features/compliance/lib/map-api-compliance";
+import { IS_MOCK_MODE } from "@/lib/api-client";
+import { complianceService } from "@/services/api";
+import { useBranch } from "@/hooks/use-branch";
 
 export interface CreateComplianceRecordPayload {
   recordType: ComplianceRecordType;
@@ -63,10 +77,29 @@ export function ComplianceStoreProvider({
 }: {
   children: React.ReactNode;
 }) {
+  const { activeBranchId, hasBranchAssignment } = useBranch();
   const [records, setRecords] = useState<ComplianceRecord[]>(
-    INITIAL_COMPLIANCE_RECORDS
+    IS_MOCK_MODE ? INITIAL_COMPLIANCE_RECORDS : []
   );
   const nextSeqRef = useRef<number>(115 + INITIAL_COMPLIANCE_RECORDS.length);
+  const usingApi = !IS_MOCK_MODE;
+
+  useEffect(() => {
+    if (!usingApi || !hasBranchAssignment) return;
+    let active = true;
+    complianceService
+      .list(activeBranchId === "all" ? undefined : activeBranchId)
+      .then((items) => {
+        if (!active) return;
+        setRecords(items.map(mapApiComplianceItemToRecord));
+      })
+      .catch(() => {
+        if (active) setRecords([]);
+      });
+    return () => {
+      active = false;
+    };
+  }, [usingApi, hasBranchAssignment, activeBranchId]);
 
   const getRecordById = useCallback(
     (recordId: string) => {
@@ -94,6 +127,45 @@ export function ComplianceStoreProvider({
         COMPLIANCE_PROPERTIES.find((p) => p.propertyId === payload.propertyId) ??
         COMPLIANCE_PROPERTIES[0];
       const actor = payload.uploadedBy?.trim() || "Sarah Jenkins";
+
+      if (usingApi) {
+        const optimistic = mapApiComplianceItemToRecord({
+          id: `temp-${Date.now()}`,
+          certificateType: mapUiCertificateTypeToApi(payload.certificateType),
+          certificateNumber: code,
+          propertyId: payload.propertyId,
+          propertyTitle: prop?.propertyName ?? payload.propertyId,
+          branchId: "",
+          branchName: prop?.branch ?? "London",
+          issuedDate: payload.issueDate,
+          expiryDate: payload.expiryDate,
+          provider: payload.relatedParty,
+          status: "Valid",
+          documentName: payload.fileName,
+        });
+        setRecords((prev) => [optimistic, ...prev]);
+        void complianceService
+          .create({
+            certificateType: mapUiCertificateTypeToApi(payload.certificateType),
+            certificateNumber: code,
+            propertyId: payload.propertyId,
+            issuedDate: payload.issueDate,
+            expiryDate: payload.expiryDate,
+            provider: payload.relatedParty,
+            documentName: payload.fileName,
+          })
+          .then((created) => {
+            setRecords((prev) =>
+              prev.map((r) =>
+                r.id === optimistic.id ? mapApiComplianceItemToRecord(created) : r
+              )
+            );
+          })
+          .catch(() => {
+            setRecords((prev) => prev.filter((r) => r.id !== optimistic.id));
+          });
+        return optimistic;
+      }
 
       const doc: CertificateDocumentVersion = {
         id: `${id}-doc-1`,
@@ -142,16 +214,10 @@ export function ComplianceStoreProvider({
       setRecords((prev) => [created, ...prev]);
       return created;
     },
-    []
+    [usingApi]
   );
 
-  /**
-   * Important Business Rule (Req #2 & #6):
-   * NEVER permanently overwrite or delete the previous certificate.
-   * Archive previous certificate into renewalHistory & documents list,
-   * promote the new certificate as current, reset reminder schedule for the new expiry date,
-   * and append to the audit trail.
-   */
+
   const replaceCertificate = useCallback(
     (recordId: string, payload: ReplaceCertificatePayload) => {
       const today = todayIsoDate();

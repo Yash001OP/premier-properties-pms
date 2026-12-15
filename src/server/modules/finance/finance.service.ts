@@ -151,6 +151,7 @@ function unmapInvoiceStatus(val: InvoiceStatus): PaymentStatus {
   if (val === InvoiceStatus.PAID) return "Paid";
   if (val === InvoiceStatus.PARTIAL) return "Partial";
   if (val === InvoiceStatus.OVERDUE) return "Overdue";
+  if (val === InvoiceStatus.VOID) return "Pending";
   return "Pending";
 }
 
@@ -356,6 +357,185 @@ export async function createInvoice(
   return mapRentIncomeDto(created);
 }
 
+export async function getInvoiceById(
+  ctx: AuthContext,
+  invoiceId: string
+): Promise<RentIncomeRecord> {
+  assertPermission(ctx, "finance:view");
+  const inv = await prisma.invoice.findFirst({
+    where: { id: invoiceId, companyId: ctx.companyId },
+    include: { property: true, unit: true, tenant: true },
+  });
+  if (!inv) throw new NotFoundError("Invoice");
+  assertBranchAccess(ctx, inv.branchId);
+  return mapRentIncomeDto(inv);
+}
+
+export async function voidInvoice(
+  ctx: AuthContext,
+  invoiceId: string,
+  requestId: string
+): Promise<RentIncomeRecord> {
+  assertPermission(ctx, "finance:write");
+  const inv = await prisma.invoice.findFirst({
+    where: { id: invoiceId, companyId: ctx.companyId },
+    include: {
+      property: true,
+      unit: true,
+      tenant: true,
+      allocations: { include: { payment: true } },
+    },
+  });
+  if (!inv) throw new NotFoundError("Invoice");
+  assertBranchAccess(ctx, inv.branchId);
+
+  if (inv.status === InvoiceStatus.VOID) {
+    return mapRentIncomeDto(inv);
+  }
+  const activeAllocations = inv.allocations.filter(
+    (a) => a.payment.status !== PaymentRecordStatus.REVERSED
+  );
+  if (toNumber(inv.amountPaid) > 0 || activeAllocations.length > 0) {
+    throw new BusinessRuleError(
+      "Cannot void an invoice with recorded payments; reverse payments first"
+    );
+  }
+  if (inv.status === InvoiceStatus.PAID) {
+    throw new BusinessRuleError("Cannot void a paid invoice");
+  }
+
+  const updated = await withTransaction(async (tx) => {
+    const next = await tx.invoice.update({
+      where: { id: inv.id },
+      data: { status: InvoiceStatus.VOID },
+      include: { property: true, unit: true, tenant: true },
+    });
+    await recordAuditLog(
+      {
+        companyId: ctx.companyId,
+        branchId: inv.branchId,
+        actorUserId: ctx.userId,
+        action: "invoice.void",
+        entityType: "Invoice",
+        entityId: inv.id,
+        beforeJson: { status: inv.status },
+        afterJson: { status: InvoiceStatus.VOID },
+        ip: ctx.ip,
+        userAgent: ctx.userAgent,
+        requestId,
+      },
+      tx
+    );
+    return next;
+  });
+
+  return mapRentIncomeDto(updated);
+}
+
+export async function reversePayment(
+  ctx: AuthContext,
+  paymentId: string,
+  requestId: string
+) {
+  assertPermission(ctx, "finance:write");
+  const payment = await prisma.payment.findFirst({
+    where: { id: paymentId, companyId: ctx.companyId },
+    include: {
+      allocations: {
+        include: { invoice: { include: { property: true, unit: true, tenant: true } } },
+      },
+    },
+  });
+  if (!payment) throw new NotFoundError("Payment");
+  assertBranchAccess(ctx, payment.branchId);
+
+  if (payment.status === PaymentRecordStatus.REVERSED) {
+    return {
+      payment,
+      invoices: payment.allocations.map((a) => mapRentIncomeDto(a.invoice)),
+      alreadyReversed: true,
+    };
+  }
+
+  const result = await withTransaction(async (tx) => {
+    for (const alloc of payment.allocations) {
+      await tx.$queryRaw`
+        SELECT id FROM invoices WHERE id = ${alloc.invoiceId}::uuid FOR UPDATE
+      `;
+    }
+
+    const updatedInvoices: RentIncomeRecord[] = [];
+    for (const alloc of payment.allocations) {
+      const inv = alloc.invoice;
+      const allocated = toNumber(alloc.allocatedAmount);
+      const nextPaid = Math.max(0, toNumber(inv.amountPaid) - allocated);
+      const total = toNumber(inv.total);
+      let nextStatus: InvoiceStatus = InvoiceStatus.PENDING;
+      if (nextPaid <= 0.001) {
+        nextStatus =
+          inv.status === InvoiceStatus.AWAITING_COUNCIL
+            ? InvoiceStatus.AWAITING_COUNCIL
+            : InvoiceStatus.PENDING;
+      } else if (nextPaid < total - 0.001) {
+        nextStatus = InvoiceStatus.PARTIAL;
+      } else {
+        nextStatus = InvoiceStatus.PAID;
+      }
+
+      const updatedInv = await tx.invoice.update({
+        where: { id: inv.id },
+        data: {
+          amountPaid: nextPaid,
+          status: nextStatus,
+          paidDate: nextPaid > 0.001 ? inv.paidDate : null,
+        },
+        include: { property: true, unit: true, tenant: true },
+      });
+      updatedInvoices.push(mapRentIncomeDto(updatedInv));
+    }
+
+    const reversed = await tx.payment.update({
+      where: { id: payment.id },
+      data: { status: PaymentRecordStatus.REVERSED },
+    });
+
+    await tx.financialTransaction.create({
+      data: {
+        companyId: ctx.companyId,
+        branchId: payment.branchId,
+        transactionType: LedgerTransactionType.PAYMENT_REVERSAL,
+        sourceType: "Payment",
+        sourceId: payment.id,
+        debitAmount: toNumber(payment.amount),
+        creditAmount: 0,
+        currency: "GBP",
+        description: `Reversal of payment ${payment.paymentReference}`,
+        createdByUserId: ctx.userId,
+      },
+    });
+
+    await recordAuditLog(
+      {
+        companyId: ctx.companyId,
+        branchId: payment.branchId,
+        actorUserId: ctx.userId,
+        action: "payment.reverse",
+        entityType: "Payment",
+        entityId: payment.id,
+        afterJson: { status: PaymentRecordStatus.REVERSED },
+        ip: ctx.ip,
+        userAgent: ctx.userAgent,
+        requestId,
+      },
+      tx
+    );
+
+    return { payment: reversed, invoices: updatedInvoices, alreadyReversed: false };
+  });
+
+  return result;
+}
+
 /**
  * Transaction-safe multi-invoice or single-invoice payment recording with idempotency
  * and immutable FinancialTransaction ledger entry (Blueprint Section 11.3).
@@ -389,9 +569,19 @@ export async function recordPayment(
   }
 
   const result = await withTransaction(async (tx) => {
+    const invoiceIds = input.allocations.map((a) => a.invoiceId);
+    for (const invoiceId of invoiceIds) {
+      await tx.$queryRaw`
+        SELECT id FROM invoices
+        WHERE company_id = ${ctx.companyId}::uuid
+          AND id = ${invoiceId}::uuid
+        FOR UPDATE
+      `;
+    }
+
     const invoices = await tx.invoice.findMany({
       where: {
-        id: { in: input.allocations.map((a) => a.invoiceId) },
+        id: { in: invoiceIds },
         companyId: ctx.companyId,
       },
       include: { property: true, unit: true, tenant: true },
@@ -404,6 +594,9 @@ export async function recordPayment(
     const primaryBranchId = invoices[0].branchId;
     for (const inv of invoices) {
       assertBranchAccess(ctx, inv.branchId);
+      if (inv.status === InvoiceStatus.VOID) {
+        throw new BusinessRuleError(`Cannot allocate payment to void invoice ${inv.invoiceNumber}`);
+      }
     }
 
     const paymentCount = await tx.payment.count({ where: { companyId: ctx.companyId } });

@@ -1,7 +1,15 @@
 "use client";
 
-import React, { createContext, useCallback, useContext, useRef, useState } from "react";
+import React, {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useRef,
+  useState,
+} from "react";
 import { apiRequest, IS_MOCK_MODE } from "@/lib/api-client";
+import { financeService } from "@/services/api";
 import {
   SAVED_INVOICE_BANK_ACCOUNTS,
   getInvoiceBranchBrand,
@@ -11,6 +19,12 @@ import {
   type InvoiceBranchId,
   type SavedBankAccountOption,
 } from "@/features/finance/lib/invoice-branding";
+import {
+  mapApiExpenseToUi,
+  mapApiPayoutToUi,
+  mapApiRentToUi,
+  mapUiPaymentMethodToApi,
+} from "@/features/finance/lib/map-api-finance";
 import {
   FINANCE_PROPERTIES,
   INITIAL_EXPENSE_RECORDS,
@@ -28,6 +42,7 @@ import {
   type PaymentMethod,
   type RentIncomeRecord,
 } from "@/features/finance/data/finance-module-data";
+import { useBranch } from "@/hooks/use-branch";
 
 export interface RecordRentPaymentPayload {
   amount: number;
@@ -94,7 +109,7 @@ interface FinanceStoreContextValue {
   recordRentPayment: (
     rentId: string,
     payload: RecordRentPaymentPayload
-  ) => { ok: boolean; error?: string };
+  ) => Promise<{ ok: boolean; error?: string }>;
   recordPayoutPayment: (
     payoutId: string,
     payload: RecordPayoutPaymentPayload
@@ -132,20 +147,48 @@ export function FinanceStoreProvider({
 }: {
   children: React.ReactNode;
 }) {
+  const { activeBranchId, hasBranchAssignment } = useBranch();
+  const usingApi = !IS_MOCK_MODE;
   const [rentRecords, setRentRecords] = useState<RentIncomeRecord[]>(
-    INITIAL_RENT_INCOME_RECORDS
+    usingApi ? [] : INITIAL_RENT_INCOME_RECORDS
   );
   const [payoutRecords, setPayoutRecords] = useState<LandlordPayoutRecord[]>(
-    INITIAL_LANDLORD_PAYOUTS
+    usingApi ? [] : INITIAL_LANDLORD_PAYOUTS
   );
   const [expenseRecords, setExpenseRecords] = useState<ExpenseRecord[]>(
-    INITIAL_EXPENSE_RECORDS
+    usingApi ? [] : INITIAL_EXPENSE_RECORDS
   );
   const [createdInvoices, setCreatedInvoices] = useState<CreatedInvoiceRecord[]>([]);
   const [savedBankAccounts, setSavedBankAccounts] = useState<SavedBankAccountOption[]>(
     SAVED_INVOICE_BANK_ACCOUNTS
   );
   const isSubmittingInvoiceRef = useRef(false);
+
+  useEffect(() => {
+    if (!usingApi || !hasBranchAssignment) return;
+    let active = true;
+    const branchId = activeBranchId === "all" ? undefined : activeBranchId;
+    Promise.all([
+      financeService.listRentIncome(branchId),
+      financeService.listPayouts(branchId),
+      financeService.listExpenses(branchId),
+    ])
+      .then(([rents, payouts, expenses]) => {
+        if (!active) return;
+        setRentRecords(rents.map(mapApiRentToUi));
+        setPayoutRecords(payouts.map(mapApiPayoutToUi));
+        setExpenseRecords(expenses.map(mapApiExpenseToUi));
+      })
+      .catch(() => {
+        if (!active) return;
+        setRentRecords([]);
+        setPayoutRecords([]);
+        setExpenseRecords([]);
+      });
+    return () => {
+      active = false;
+    };
+  }, [usingApi, hasBranchAssignment, activeBranchId]);
 
   const isDuplicateInvoiceReference = useCallback(
     (ref: string): boolean => {
@@ -309,10 +352,10 @@ export function FinanceStoreProvider({
   );
 
   const recordRentPayment = useCallback(
-    (
+    async (
       rentId: string,
       payload: RecordRentPaymentPayload
-    ): { ok: boolean; error?: string } => {
+    ): Promise<{ ok: boolean; error?: string }> => {
       const target = rentRecords.find((r) => r.id === rentId);
       if (!target) return { ok: false, error: "Rent record not found." };
 
@@ -339,10 +382,32 @@ export function FinanceStoreProvider({
         };
       }
 
+      if (usingApi) {
+        try {
+          const updated = await financeService.recordPayment(rentId, payload.amount, {
+            method: mapUiPaymentMethodToApi(payload.method),
+            externalReference: payload.reference.trim(),
+            idempotencyKey: `ui-rent-${rentId}-${payload.reference.trim()}`,
+          });
+          setRentRecords((prev) =>
+            prev.map((rec) => (rec.id === rentId ? mapApiRentToUi(updated) : rec))
+          );
+          void financeService.listRentIncome(
+            activeBranchId === "all" ? undefined : activeBranchId
+          ).then((rents) => setRentRecords(rents.map(mapApiRentToUi)));
+          return { ok: true };
+        } catch (error) {
+          return {
+            ok: false,
+            error:
+              error instanceof Error ? error.message : "Failed to record payment via API",
+          };
+        }
+      }
+
       const today = todayUkLabel();
       const nextPaid = roundCurrency(target.amountPaid + payload.amount);
       const remaining = roundCurrency(Math.max(0, target.amountDue - nextPaid));
-      // Mandatory business rule: Partial payment NEVER auto-marks Paid / Receipted
       const nextStatus: RentIncomeRecord["status"] =
         remaining === 0 ? "Paid / Receipted" : "Part-paid";
 
@@ -384,7 +449,7 @@ export function FinanceStoreProvider({
 
       return { ok: true };
     },
-    [rentRecords, isDuplicatePaymentReference]
+    [rentRecords, isDuplicatePaymentReference, usingApi, activeBranchId]
   );
 
   const recordPayoutPayment = useCallback(

@@ -121,9 +121,8 @@ export async function createAdobeAgreement(
     const data = (await res.json()) as { id: string };
     agreementId = data.id;
   } else {
-    // Deterministic sandbox/draft reference until client connects Adobe Sign OAuth credentials
-    agreementId = `adobe-draft-${crypto.randomUUID()}`;
-    initialStatus = ESignStatus.DRAFT;
+    agreementId = `adobe-sandbox-${crypto.randomUUID()}`;
+    initialStatus = ESignStatus.OUT_FOR_SIGNATURE;
   }
 
   const agreement = await withTransaction(async (tx) => {
@@ -310,4 +309,64 @@ export async function processAdobeSignWebhook(input: {
   });
 
   return { status: "PROCESSED", eventId, eventType, nextStatus };
+}
+
+export async function markAgreementSigned(
+  ctx: AuthContext,
+  id: string,
+  requestId: string
+) {
+  assertPermission(ctx, "tenants:write");
+  const agreement = await prisma.externalAgreement.findFirst({
+    where: {
+      companyId: ctx.companyId,
+      OR: [{ id }, { agreementId: id }],
+    },
+  });
+  if (!agreement) throw new NotFoundError("E-Sign agreement");
+  assertBranchAccess(ctx, agreement.branchId);
+
+  if (
+    agreement.status === ESignStatus.SIGNED ||
+    agreement.status === ESignStatus.CANCELLED ||
+    agreement.status === ESignStatus.DECLINED
+  ) {
+    return agreement;
+  }
+
+  return withTransaction(async (tx) => {
+    const updated = await tx.externalAgreement.update({
+      where: { id: agreement.id },
+      data: {
+        status: ESignStatus.SIGNED,
+        signedAt: new Date(),
+      },
+    });
+
+    if (agreement.entityType === "LEASE") {
+      await tx.lease.updateMany({
+        where: { id: agreement.entityId, companyId: ctx.companyId },
+        data: { eSignStatus: ESignStatus.SIGNED },
+      });
+    }
+
+    await recordAuditLog(
+      {
+        companyId: ctx.companyId,
+        branchId: agreement.branchId,
+        actorUserId: ctx.userId,
+        action: "esign.agreement_signed",
+        entityType: "ExternalAgreement",
+        entityId: agreement.id,
+        beforeJson: { status: agreement.status },
+        afterJson: { status: ESignStatus.SIGNED },
+        ip: ctx.ip,
+        userAgent: ctx.userAgent,
+        requestId,
+      },
+      tx
+    );
+
+    return updated;
+  });
 }

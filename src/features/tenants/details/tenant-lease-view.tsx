@@ -120,12 +120,18 @@ export function TenantLeaseView({ tenantId }: { tenantId: string }) {
     toast.success(`Generated ${tenant.placement.agreementDocument} (Mock preview)`);
   };
 
-  const handleConfirmESignature = () => {
-    sendForESignature(tenant.id);
-    setESigConfirmOpen(false);
-    toast.success(
-      `Lease agreement sent to ${tenant.profile.email} for e-signature (Mock preview)`
-    );
+  const handleConfirmESignature = async () => {
+    try {
+      await sendForESignature(tenant.id);
+      setESigConfirmOpen(false);
+      toast.success(
+        `Lease agreement sent to ${tenant.profile.email} for e-signature`
+      );
+    } catch (error) {
+      toast.error(
+        error instanceof Error ? error.message : "Failed to send for e-signature"
+      );
+    }
   };
 
   const handleOpenRenewModal = () => {

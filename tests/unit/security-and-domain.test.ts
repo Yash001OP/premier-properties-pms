@@ -20,6 +20,14 @@ import { ForbiddenError } from "@/server/http/errors";
 import { createPropertySchema } from "@/server/modules/properties/properties.service";
 import { recordPaymentSchema } from "@/server/modules/finance/finance.service";
 import { createDocumentMetadataSchema } from "@/server/modules/documents/documents.service";
+import {
+  computeComplianceStatus,
+  createComplianceSchema,
+  daysRemainingInLondon,
+  isLondonComplianceReminderHour,
+  updateComplianceSchema,
+} from "@/server/modules/compliance/compliance.service";
+import { ComplianceStatus } from "@prisma/client";
 import type { AuthContext } from "@/server/auth/session";
 
 function makeCtx(overrides: Partial<AuthContext> = {}): AuthContext {
@@ -172,5 +180,63 @@ describe("Zod DTO Validation", () => {
       sizeBytes: 1024 * 500,
     });
     expect(doc.category).toBe("Passport");
+  });
+
+  it("computes compliance status windows from expiry date", () => {
+    const now = new Date("2026-12-15T12:00:00.000Z");
+    expect(computeComplianceStatus(null, now)).toBe(ComplianceStatus.MISSING);
+    expect(computeComplianceStatus(new Date("2026-12-01"), now)).toBe(
+      ComplianceStatus.EXPIRED
+    );
+    expect(computeComplianceStatus(new Date("2026-12-30"), now)).toBe(
+      ComplianceStatus.EXPIRING_SOON
+    );
+    expect(computeComplianceStatus(new Date("2027-06-01"), now)).toBe(
+      ComplianceStatus.VALID
+    );
+  });
+
+  it("validates compliance create and update schemas", () => {
+    const created = createComplianceSchema.parse({
+      certificateType: "Gas Safety (CP12)",
+      certificateNumber: "CP12-TEST-001",
+      propertyId: "20000000-0000-4000-8000-000000000001",
+      expiryDate: "2027-01-15",
+    });
+    expect(created.certificateType).toBe("Gas Safety (CP12)");
+    const updated = updateComplianceSchema.parse({
+      provider: "Boiler Safe Ltd",
+      expiryDate: "2027-02-01",
+    });
+    expect(updated.provider).toBe("Boiler Safe Ltd");
+    expect(() =>
+      createComplianceSchema.parse({
+        certificateType: "Unknown",
+        certificateNumber: "X",
+        propertyId: "bad",
+      })
+    ).toThrow();
+  });
+
+  it("computes London calendar-day remaining across GMT and BST", () => {
+    const expiry = new Date("2026-03-30T00:00:00.000Z");
+    const gmtMorning = new Date("2026-03-28T10:00:00.000Z");
+    expect(daysRemainingInLondon(expiry, gmtMorning)).toBe(2);
+
+    const bstMorning = new Date("2026-03-30T06:30:00.000Z");
+    expect(daysRemainingInLondon(expiry, bstMorning)).toBe(0);
+
+    const overdue = new Date("2026-04-01T12:00:00.000Z");
+    expect(daysRemainingInLondon(expiry, overdue)).toBeLessThan(0);
+
+    expect(isLondonComplianceReminderHour(new Date("2026-06-15T06:15:00.000Z"))).toBe(
+      true
+    );
+    expect(isLondonComplianceReminderHour(new Date("2026-01-15T07:15:00.000Z"))).toBe(
+      true
+    );
+    expect(isLondonComplianceReminderHour(new Date("2026-01-15T09:15:00.000Z"))).toBe(
+      false
+    );
   });
 });

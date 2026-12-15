@@ -2,6 +2,7 @@
 
 import React, { createContext, useCallback, useContext, useState } from "react";
 import { API_BASE_URL, IS_MOCK_MODE } from "@/lib/api-client";
+import { eSignService, leasesService } from "@/services/api";
 import {
   INITIAL_TENANTS_DATA,
   PROPERTY_UNIT_CATALOG,
@@ -137,7 +138,7 @@ interface TenantsStoreContextValue {
   getTenantById: (tenantId: string) => TenantRecord | undefined;
   addTenant: (payload: CreateTenantPayload) => TenantRecord;
   updateTenantProfile: (tenantId: string, payload: UpdateTenantProfilePayload) => void;
-  sendForESignature: (tenantId: string) => void;
+  sendForESignature: (tenantId: string) => Promise<void>;
   renewLease: (tenantId: string, payload: RenewLeasePayload) => void;
   recordNotice: (tenantId: string, payload: RecordNoticePayload) => void;
   archiveTenant: (tenantId: string) => void;
@@ -376,31 +377,61 @@ export function TenantsStoreProvider({ children }: { children: React.ReactNode }
     []
   );
 
-  const sendForESignature = useCallback((tenantId: string) => {
+  const sendForESignature = useCallback(async (tenantId: string) => {
     const today = todayUkLabel();
+    const tenant = tenants.find((t) => t.id === tenantId);
+    if (!tenant) return;
+
+    if (!IS_MOCK_MODE) {
+      const leases = await leasesService.list();
+      const matched =
+        leases.find(
+          (lease) =>
+            lease.tenantName.toLowerCase() === tenant.profile.fullName.toLowerCase()
+        ) ?? leases[0];
+      if (!matched) {
+        throw new Error("No lease found to send for e-signature");
+      }
+      await eSignService.createAgreement({
+        entityType: "LEASE",
+        entityId: matched.id,
+        branchId: matched.branchId,
+        title: `${matched.leaseNumber} — ${tenant.profile.fullName}`,
+        signers: [
+          {
+            email: tenant.profile.email,
+            name: tenant.profile.fullName,
+            role: "SIGNER",
+            order: 1,
+          },
+        ],
+        idempotencyKey: `lease-esign-${matched.id}-${tenant.id}`,
+      });
+    }
+
     setTenants((prev) =>
-      prev.map((tenant) => {
-        if (tenant.id !== tenantId) return tenant;
+      prev.map((row) => {
+        if (row.id !== tenantId) return row;
         return {
-          ...tenant,
+          ...row,
           placement: {
-            ...tenant.placement,
+            ...row.placement,
             eSignatureStatus: "Sent / Pending",
           },
           recordHistory: [
-            ...tenant.recordHistory.slice(0, -1),
+            ...row.recordHistory.slice(0, -1),
             {
-              id: `${tenant.id}-ev-esig-${tenant.recordHistory.length + 1}`,
+              id: `${row.id}-ev-esig-${row.recordHistory.length + 1}`,
               label: "Lease sent for e-signature",
               dateLabel: today,
               recorded: true,
             },
-            tenant.recordHistory[tenant.recordHistory.length - 1],
+            row.recordHistory[row.recordHistory.length - 1],
           ],
         };
       })
     );
-  }, []);
+  }, [tenants]);
 
   const renewLease = useCallback((tenantId: string, payload: RenewLeasePayload) => {
     const today = todayUkLabel();

@@ -73,9 +73,20 @@ export function ComplianceView() {
   const branchScopedRecords = useMemo(() => {
     if (!hasBranchAssignment) return [];
     if (canAccessAllBranches) return records;
+    const allowedBranchIds = new Set(accessibleBranches.map((b) => b.id));
+    const hasApiBranchIds = records.some((r) => Boolean(r.branchId));
+    if (hasApiBranchIds) {
+      return records.filter((r) => r.branchId && allowedBranchIds.has(r.branchId));
+    }
     const allowedSet = new Set(allowedComplianceBranches);
     return records.filter((r) => allowedSet.has(r.branch));
-  }, [records, hasBranchAssignment, canAccessAllBranches, allowedComplianceBranches]);
+  }, [
+    records,
+    hasBranchAssignment,
+    canAccessAllBranches,
+    allowedComplianceBranches,
+    accessibleBranches,
+  ]);
 
   const branchScopedProperties = useMemo(() => {
     if (!hasBranchAssignment) return [];

@@ -50,6 +50,24 @@ export const createComplianceSchema = z.object({
   documentName: z.string().trim().nullable().optional(),
 });
 
+export const updateComplianceSchema = z.object({
+  certificateNumber: z.string().trim().min(2).max(120).optional(),
+  issuedDate: z.string().nullable().optional(),
+  expiryDate: z.string().nullable().optional(),
+  provider: z.string().trim().min(1).max(200).optional(),
+  epcRating: z.string().trim().nullable().optional(),
+  documentId: z.string().uuid().optional().nullable(),
+  documentName: z.string().trim().nullable().optional(),
+});
+
+export type ComplianceTypeDto = {
+  id: string;
+  code: string;
+  name: string;
+  defaultValidityDays: number;
+  reminderWindowsDays: number[];
+};
+
 export const createInspectionSchema = z.object({
   type: z
     .enum([
@@ -64,9 +82,17 @@ export const createInspectionSchema = z.object({
     ])
     .default("Periodic"),
   propertyId: z.string().uuid(),
-  unitId: z.string().uuid().optional().nullable(),
+  unitId: z.preprocess(
+    (v) => (v === "" || v === undefined ? null : v),
+    z.string().uuid().nullable().optional()
+  ),
+  unitCode: z.preprocess(
+    (v) => (v === "" || v === undefined ? null : v),
+    z.string().trim().max(40).nullable().optional()
+  ),
   inspectorName: z.string().trim().min(2).max(120).optional(),
   scheduledDate: z.string(),
+  completedDate: z.string().optional().nullable(),
   tenantPresent: z.boolean().default(false),
   overallCondition: z.string().trim().optional().nullable(),
   checklist: z
@@ -75,6 +101,14 @@ export const createInspectionSchema = z.object({
         area: z.string().trim(),
         status: z.enum(["OK", "Issue"]),
         notes: z.string().optional(),
+      })
+    )
+    .optional(),
+  reportedIssues: z
+    .array(
+      z.object({
+        id: z.string().optional(),
+        description: z.string().trim().min(1),
       })
     )
     .optional(),
@@ -113,9 +147,12 @@ export const signOutKeySchema = z.object({
 // Helpers & Mappers
 // ============================================================================
 
-function computeComplianceStatus(expiryDate: Date | null): ComplianceStatus {
+export function computeComplianceStatus(
+  expiryDate: Date | null,
+  now: Date = new Date()
+): ComplianceStatus {
   if (!expiryDate) return ComplianceStatus.MISSING;
-  const daysLeft = Math.ceil((expiryDate.getTime() - Date.now()) / 86_400_000);
+  const daysLeft = Math.ceil((expiryDate.getTime() - now.getTime()) / 86_400_000);
   if (daysLeft < 0) return ComplianceStatus.EXPIRED;
   if (daysLeft <= 30) return ComplianceStatus.EXPIRING_SOON;
   return ComplianceStatus.VALID;
@@ -126,6 +163,36 @@ function unmapComplianceStatus(val: ComplianceStatus): ComplianceItem["status"] 
   if (val === ComplianceStatus.EXPIRED) return "Expired";
   if (val === ComplianceStatus.MISSING) return "Missing";
   return "Valid";
+}
+
+function toComplianceDto(c: {
+  id: string;
+  certificateType: string;
+  certificateNumber: string;
+  propertyId: string;
+  property: { title: string };
+  branchId: string;
+  branch: { name: string };
+  issuedAt: Date | null;
+  expiresAt: Date | null;
+  provider: string;
+  status: ComplianceStatus;
+  documentName: string | null;
+}): ComplianceItem {
+  return {
+    id: c.id,
+    certificateType: c.certificateType as ComplianceItem["certificateType"],
+    certificateNumber: c.certificateNumber,
+    propertyId: c.propertyId,
+    propertyTitle: c.property.title,
+    branchId: c.branchId,
+    branchName: c.branch.name,
+    issuedDate: formatNullableDateOnly(c.issuedAt),
+    expiryDate: formatNullableDateOnly(c.expiresAt),
+    provider: c.provider,
+    status: unmapComplianceStatus(computeComplianceStatus(c.expiresAt)),
+    documentName: c.documentName,
+  };
 }
 
 function mapInspectionType(val: string): InspectionType {
@@ -213,20 +280,115 @@ export async function listCompliance(
     orderBy: { expiresAt: "asc" },
   });
 
-  return rows.map((c) => ({
-    id: c.id,
-    certificateType: c.certificateType as ComplianceItem["certificateType"],
-    certificateNumber: c.certificateNumber,
-    propertyId: c.propertyId,
-    propertyTitle: c.property.title,
-    branchId: c.branchId,
-    branchName: c.branch.name,
-    issuedDate: formatNullableDateOnly(c.issuedAt),
-    expiryDate: formatNullableDateOnly(c.expiresAt),
-    provider: c.provider,
-    status: unmapComplianceStatus(computeComplianceStatus(c.expiresAt)),
-    documentName: c.documentName,
+  return rows.map(toComplianceDto);
+}
+
+export async function listComplianceTypes(
+  ctx: AuthContext
+): Promise<ComplianceTypeDto[]> {
+  assertPermission(ctx, "compliance:view");
+  const rows = await prisma.complianceType.findMany({
+    orderBy: { name: "asc" },
+  });
+  return rows.map((t) => ({
+    id: t.id,
+    code: t.code,
+    name: t.name,
+    defaultValidityDays: t.defaultValidityDays,
+    reminderWindowsDays: Array.isArray(t.reminderPolicyJson)
+      ? (t.reminderPolicyJson as number[])
+      : [90, 60, 30, 7],
   }));
+}
+
+export async function getComplianceById(
+  ctx: AuthContext,
+  id: string
+): Promise<ComplianceItem> {
+  assertPermission(ctx, "compliance:view");
+  const row = await prisma.complianceRecord.findFirst({
+    where: { id, companyId: ctx.companyId },
+    include: { property: true, branch: true },
+  });
+  if (!row) throw new NotFoundError("Compliance record");
+  assertBranchAccess(ctx, row.branchId);
+  return toComplianceDto(row);
+}
+
+export async function updateCompliance(
+  ctx: AuthContext,
+  id: string,
+  input: z.infer<typeof updateComplianceSchema>,
+  requestId: string
+): Promise<ComplianceItem> {
+  assertPermission(ctx, "compliance:write");
+  const existing = await prisma.complianceRecord.findFirst({
+    where: { id, companyId: ctx.companyId },
+  });
+  if (!existing) throw new NotFoundError("Compliance record");
+  assertBranchAccess(ctx, existing.branchId);
+
+  const expiresAt =
+    input.expiryDate === undefined
+      ? existing.expiresAt
+      : input.expiryDate
+        ? new Date(input.expiryDate)
+        : null;
+  const status = computeComplianceStatus(expiresAt);
+
+  const updated = await withTransaction(async (tx) => {
+    const rec = await tx.complianceRecord.update({
+      where: { id: existing.id },
+      data: {
+        ...(input.certificateNumber !== undefined
+          ? { certificateNumber: input.certificateNumber }
+          : {}),
+        ...(input.issuedDate !== undefined
+          ? { issuedAt: input.issuedDate ? new Date(input.issuedDate) : null }
+          : {}),
+        ...(input.expiryDate !== undefined ? { expiresAt } : {}),
+        ...(input.provider !== undefined ? { provider: input.provider } : {}),
+        ...(input.epcRating !== undefined ? { epcRating: input.epcRating } : {}),
+        ...(input.documentId !== undefined ? { documentId: input.documentId } : {}),
+        ...(input.documentName !== undefined
+          ? { documentName: input.documentName }
+          : {}),
+        status,
+      },
+      include: { property: true, branch: true },
+    });
+
+    await recordAuditLog(
+      {
+        companyId: ctx.companyId,
+        branchId: existing.branchId,
+        actorUserId: ctx.userId,
+        action: "compliance.update",
+        entityType: "ComplianceRecord",
+        entityId: rec.id,
+        beforeJson: {
+          certificateNumber: existing.certificateNumber,
+          expiresAt: existing.expiresAt,
+          provider: existing.provider,
+          status: existing.status,
+        },
+        afterJson: {
+          certificateNumber: rec.certificateNumber,
+          expiresAt: rec.expiresAt,
+          provider: rec.provider,
+          status: rec.status,
+        },
+        ip: ctx.ip,
+        userAgent: ctx.userAgent,
+        requestId,
+      },
+      tx
+    );
+
+    return rec;
+  });
+
+  return toComplianceDto(updated);
 }
 
 export async function createCompliance(
@@ -303,29 +465,55 @@ export async function createCompliance(
     return rec;
   });
 
-  return {
-    id: created.id,
-    certificateType: created.certificateType as ComplianceItem["certificateType"],
-    certificateNumber: created.certificateNumber,
-    propertyId: created.propertyId,
-    propertyTitle: created.property.title,
-    branchId: created.branchId,
-    branchName: created.branch.name,
-    issuedDate: formatNullableDateOnly(created.issuedAt),
-    expiryDate: formatNullableDateOnly(created.expiresAt),
-    provider: created.provider,
-    status: unmapComplianceStatus(created.status),
-    documentName: created.documentName,
-  };
+  return toComplianceDto(created);
+}
+
+/** Calendar-day difference in Europe/London (handles GMT/BST). */
+export function daysRemainingInLondon(
+  expiryDate: Date,
+  now: Date = new Date()
+): number {
+  const fmt = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Europe/London",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  });
+  const todayParts = fmt.format(now);
+  const expiryParts = fmt.format(expiryDate);
+  const todayUtc = Date.UTC(
+    Number(todayParts.slice(0, 4)),
+    Number(todayParts.slice(5, 7)) - 1,
+    Number(todayParts.slice(8, 10))
+  );
+  const expiryUtc = Date.UTC(
+    Number(expiryParts.slice(0, 4)),
+    Number(expiryParts.slice(5, 7)) - 1,
+    Number(expiryParts.slice(8, 10))
+  );
+  return Math.round((expiryUtc - todayUtc) / 86_400_000);
+}
+
+export function isLondonComplianceReminderHour(now: Date = new Date()): boolean {
+  const parts = new Intl.DateTimeFormat("en-GB", {
+    timeZone: "Europe/London",
+    hour: "2-digit",
+    hourCycle: "h23",
+  }).formatToParts(now);
+  const hour = Number(parts.find((p) => p.type === "hour")?.value ?? "-1");
+  return hour === 7;
 }
 
 /**
  * Daily Compliance Reminder Runner (Blueprint Section 11.4):
  * Scans active compliance records whose expiry dates fall within [90, 60, 30, 7] day
  * windows, prevents duplicates via unique (complianceRecordId, reminderWindowDays),
- * and emits in-app + email notifications.
+ * escalates overdue records (window 0), and emits in-app notifications.
  */
-export async function runComplianceReminderSweep(companyId?: string) {
+export async function runComplianceReminderSweep(
+  companyId?: string,
+  now: Date = new Date()
+) {
   const records = await prisma.complianceRecord.findMany({
     where: {
       ...(companyId ? { companyId } : {}),
@@ -337,21 +525,25 @@ export async function runComplianceReminderSweep(companyId?: string) {
     },
   });
 
-  const now = new Date();
   let createdReminders = 0;
+  let escalations = 0;
 
   for (const rec of records) {
     if (!rec.expiresAt) continue;
-    const daysRemaining = Math.ceil((rec.expiresAt.getTime() - now.getTime()) / 86_400_000);
+    const daysRemaining = daysRemainingInLondon(rec.expiresAt, now);
     const windows = Array.isArray(rec.complianceType.reminderPolicyJson)
       ? (rec.complianceType.reminderPolicyJson as number[])
       : [90, 60, 30, 7];
 
-    const matchedWindow = windows
-      .sort((a, b) => a - b)
-      .find((w) => daysRemaining <= w && daysRemaining >= 0);
+    const matchedWindow =
+      daysRemaining < 0
+        ? 0
+        : windows
+            .slice()
+            .sort((a, b) => a - b)
+            .find((w) => daysRemaining <= w && daysRemaining >= 0);
 
-    const newStatus = computeComplianceStatus(rec.expiresAt);
+    const newStatus = computeComplianceStatus(rec.expiresAt, now);
     if (newStatus !== rec.status) {
       await prisma.complianceRecord.update({
         where: { id: rec.id },
@@ -360,6 +552,8 @@ export async function runComplianceReminderSweep(companyId?: string) {
     }
 
     if (matchedWindow === undefined) continue;
+
+    const isOverdueEscalation = matchedWindow === 0 && daysRemaining < 0;
 
     try {
       await prisma.$transaction(async (tx) => {
@@ -374,11 +568,16 @@ export async function runComplianceReminderSweep(companyId?: string) {
           data: {
             companyId: rec.companyId,
             branchId: rec.branchId,
-            title: `${rec.certificateType} expiring in ${daysRemaining} days`,
-            message: `${rec.property.title} (${rec.certificateNumber}) expires on ${formatDateOnly(rec.expiresAt)}.`,
+            title: isOverdueEscalation
+              ? `${rec.certificateType} OVERDUE — escalate to manager`
+              : `${rec.certificateType} expiring in ${daysRemaining} days`,
+            message: isOverdueEscalation
+              ? `${rec.property.title} (${rec.certificateNumber}) expired on ${formatDateOnly(rec.expiresAt)}. Escalated to branch manager / director.`
+              : `${rec.property.title} (${rec.certificateNumber}) expires on ${formatDateOnly(rec.expiresAt)}.`,
             category: NotificationCategory.COMPLIANCE,
-            severity:
-              matchedWindow <= 7
+            severity: isOverdueEscalation
+              ? NotificationSeverity.CRITICAL
+              : matchedWindow <= 7
                 ? NotificationSeverity.CRITICAL
                 : NotificationSeverity.WARNING,
             href: "/compliance",
@@ -388,8 +587,8 @@ export async function runComplianceReminderSweep(companyId?: string) {
         });
       });
       createdReminders += 1;
+      if (isOverdueEscalation) escalations += 1;
     } catch (err) {
-      // Unique constraint (complianceRecordId, reminderWindowDays) prevents duplicates
       if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === "P2002") {
         continue;
       }
@@ -397,7 +596,7 @@ export async function runComplianceReminderSweep(companyId?: string) {
     }
   }
 
-  return { scanned: records.length, createdReminders };
+  return { scanned: records.length, createdReminders, escalations };
 }
 
 // ============================================================================
@@ -451,11 +650,29 @@ export async function createInspection(
   if (!property) throw new NotFoundError("Property");
   assertBranchAccess(ctx, property.branchId);
 
+  let resolvedUnitId = input.unitId ?? null;
+  if (!resolvedUnitId && input.unitCode) {
+    const unit = await prisma.unit.findFirst({
+      where: {
+        propertyId: property.id,
+        code: input.unitCode,
+        deletedAt: null,
+      },
+    });
+    resolvedUnitId = unit?.id ?? null;
+  }
+
   const count = await prisma.inspection.count({ where: { companyId: ctx.companyId } });
   const reference = `INS-${901 + count}`;
 
-  const issueFindings = input.checklist
-    ? input.checklist.filter((item) => item.status === "Issue").length
+  const checklistFromIssues = input.reportedIssues?.map((issue) => ({
+    area: "Reported Issue",
+    status: "Issue" as const,
+    notes: issue.description,
+  }));
+  const checklist = input.checklist ?? checklistFromIssues;
+  const issueFindings = checklist
+    ? checklist.filter((item) => item.status === "Issue").length
     : input.findingsCount;
 
   const created = await withTransaction(async (tx) => {
@@ -464,15 +681,16 @@ export async function createInspection(
         companyId: ctx.companyId,
         branchId: property.branchId,
         propertyId: property.id,
-        unitId: input.unitId ?? null,
+        unitId: resolvedUnitId,
         reference,
         type: mapInspectionType(input.type),
         inspectorUserId: ctx.userId,
         inspectorName: input.inspectorName ?? ctx.fullName,
         scheduledAt: new Date(input.scheduledDate),
+        completedAt: input.completedDate ? new Date(input.completedDate) : null,
         tenantPresent: input.tenantPresent,
         overallCondition: input.overallCondition ?? null,
-        checklistJson: input.checklist ?? undefined,
+        checklistJson: checklist ?? undefined,
         findingsCount: issueFindings,
         summary: input.summary,
         nextDueDate: input.nextDueDate ? new Date(input.nextDueDate) : null,

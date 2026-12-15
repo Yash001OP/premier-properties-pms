@@ -346,11 +346,8 @@ function InspectionsViewContent() {
 
       setInspections((prev) => [created, ...prev]);
       setLogOpen(false);
-      // Do not revoke saved photo preview URLs so Review Dialog can display them in this session
       resetLogDialogState(false);
-      toast.success(
-        `Inspection ${created.reference} logged as ${created.status} (Mock preview)`
-      );
+      toast.success(`Inspection ${created.reference} logged as ${created.status}`);
     } finally {
       setIsSavingLog(false);
     }
@@ -381,7 +378,7 @@ function InspectionsViewContent() {
     setInspections((prev) => [created, ...prev]);
     setAddOpen(false);
     setFormState((f) => ({ ...f, summary: "" }));
-    toast.success(`Inspection ${created.reference} scheduled (Mock preview)`);
+    toast.success(`Inspection ${created.reference} scheduled`);
   };
 
   const handleComplete = useCallback(async (item: Inspection) => {
@@ -389,7 +386,7 @@ function InspectionsViewContent() {
     const updated = await inspectionsService.updateStatus(item.id, "Completed");
     setInspections((prev) => prev.map((i) => (i.id === updated.id ? updated : i)));
     setManualReviewItem((prev) => (prev?.id === updated.id ? updated : prev));
-    toast.success(`${item.reference} marked as completed (Mock preview)`);
+    toast.success(`${item.reference} marked as completed`);
   }, [canWriteInspections]);
 
   const tabCounts = useMemo(() => {
