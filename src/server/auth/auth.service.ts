@@ -3,9 +3,23 @@ import { prisma, withTransaction } from "@/server/db/prisma";
 import { recordAuditLog } from "@/server/audit/audit.service";
 import {
   BusinessRuleError,
+  RateLimitError,
   UnauthorizedError,
   ValidationError,
 } from "@/server/http/errors";
+import {
+  LOGIN_FAILURE_LIMIT,
+  LOGIN_FAILURE_WINDOW_MS,
+  MFA_FAILURE_LIMIT,
+  MFA_FAILURE_WINDOW_MS,
+  isPrivilegedMfaRole,
+  mfaSetupRequired,
+} from "@/server/auth/mfa";
+import {
+  assertNotRateLimited,
+  recordRateLimitFailure,
+  resetRateLimit,
+} from "@/server/utils/rate-limit";
 import {
   buildTotpOtpAuthUri,
   decryptSensitive,
@@ -47,27 +61,58 @@ export async function signInWithPassword(input: {
   requestId: string;
 }) {
   const normalizedEmail = input.email.trim().toLowerCase();
+  const loginKey = `login-fail:${normalizedEmail}:${input.ip}`;
+  assertNotRateLimited(loginKey, LOGIN_FAILURE_LIMIT);
+
   const user = await prisma.user.findUnique({
     where: { email: normalizedEmail },
   });
 
   if (!user || user.deletedAt || !verifyPassword(input.password, user.passwordHash)) {
+    try {
+      recordRateLimitFailure(loginKey, LOGIN_FAILURE_LIMIT, LOGIN_FAILURE_WINDOW_MS);
+    } catch (error) {
+      if (error instanceof RateLimitError) throw error;
+      throw error;
+    }
     throw new UnauthorizedError("Invalid email or password");
   }
+
+  resetRateLimit(loginKey);
 
   if (user.status !== UserStatus.ACTIVE) {
     throw new UnauthorizedError(`Account is ${user.status.toLowerCase()}; contact Director or HR`);
   }
 
-  let mfaVerified = !user.twoFactorEnabled;
+  const userRole = await prisma.userRole.findFirst({
+    where: { userId: user.id },
+    include: { role: true },
+  });
+  const roleCode = userRole?.role.code ?? "property_officer";
+
+  let mfaVerified = !user.twoFactorEnabled && !isPrivilegedMfaRole(roleCode);
   if (user.twoFactorEnabled && input.totpCode) {
+    const mfaKey = `mfa-fail:${user.id}`;
+    assertNotRateLimited(mfaKey, MFA_FAILURE_LIMIT);
     if (!user.twoFactorSecretEnc) {
       throw new BusinessRuleError("2FA is enabled but secret is missing");
     }
     const secret = decryptSensitive(user.twoFactorSecretEnc);
     if (!verifyTotpCode(secret, input.totpCode)) {
+      await recordAuditLog({
+        companyId: user.companyId,
+        actorUserId: user.id,
+        action: "auth.2fa_failed",
+        entityType: "User",
+        entityId: user.id,
+        ip: input.ip,
+        userAgent: input.userAgent,
+        requestId: input.requestId,
+      });
+      recordRateLimitFailure(mfaKey, MFA_FAILURE_LIMIT, MFA_FAILURE_WINDOW_MS);
       throw new UnauthorizedError("Invalid two-factor authentication code");
     }
+    resetRateLimit(mfaKey);
     mfaVerified = true;
   }
 
@@ -119,6 +164,10 @@ export async function signInWithPassword(input: {
     token: rawToken,
     expiresAt,
     mfaRequired: user.twoFactorEnabled && !mfaVerified,
+    mfaSetupRequired: mfaSetupRequired({
+      role: roleCode,
+      twoFactorEnabled: user.twoFactorEnabled,
+    }),
     user: toAuthUserDto(ctx),
     permissions: Array.from(ctx.permissions),
     allowedBranchIds: ctx.allowedBranchIds,
@@ -153,6 +202,11 @@ export async function signOutSession(
 }
 
 export async function initiateTwoFactorSetup(ctx: AuthContext) {
+  const existing = await prisma.user.findUnique({ where: { id: ctx.userId } });
+  if (existing?.twoFactorEnabled) {
+    throw new BusinessRuleError("Two-factor authentication is already enabled");
+  }
+
   const secret = generateTotpSecret();
   const encrypted = encryptSensitive(secret);
 
@@ -179,12 +233,26 @@ export async function confirmTwoFactorSetup(
     throw new BusinessRuleError("2FA setup has not been initiated");
   }
 
+  const mfaKey = `mfa-fail:${ctx.userId}`;
+  assertNotRateLimited(mfaKey, MFA_FAILURE_LIMIT);
   const secret = decryptSensitive(user.twoFactorSecretEnc);
   if (!verifyTotpCode(secret, code)) {
+    await recordAuditLog({
+      companyId: ctx.companyId,
+      actorUserId: ctx.userId,
+      action: "auth.2fa_failed",
+      entityType: "User",
+      entityId: ctx.userId,
+      ip: ctx.ip,
+      userAgent: ctx.userAgent,
+      requestId,
+    });
+    recordRateLimitFailure(mfaKey, MFA_FAILURE_LIMIT, MFA_FAILURE_WINDOW_MS);
     throw new ValidationError("Invalid verification code", [
       { field: "code", message: "The 6-digit TOTP code is invalid or expired" },
     ]);
   }
+  resetRateLimit(mfaKey);
 
   const backupCodes = Array.from({ length: 8 }, () =>
     generateRandomToken(6).toUpperCase().slice(0, 10)
@@ -231,6 +299,9 @@ export async function verifySessionTwoFactor(
     throw new BusinessRuleError("Two-factor authentication is not enabled on this account");
   }
 
+  const mfaKey = `mfa-fail:${ctx.userId}`;
+  assertNotRateLimited(mfaKey, MFA_FAILURE_LIMIT);
+
   const secret = decryptSensitive(user.twoFactorSecretEnc);
   let verified = verifyTotpCode(secret, code);
 
@@ -249,8 +320,21 @@ export async function verifySessionTwoFactor(
   }
 
   if (!verified) {
+    await recordAuditLog({
+      companyId: ctx.companyId,
+      actorUserId: ctx.userId,
+      action: "auth.2fa_failed",
+      entityType: "User",
+      entityId: ctx.userId,
+      ip: ctx.ip,
+      userAgent: ctx.userAgent,
+      requestId,
+    });
+    recordRateLimitFailure(mfaKey, MFA_FAILURE_LIMIT, MFA_FAILURE_WINDOW_MS);
     throw new UnauthorizedError("Invalid two-factor authentication code");
   }
+
+  resetRateLimit(mfaKey);
 
   await withTransaction(async (tx) => {
     await tx.session.update({

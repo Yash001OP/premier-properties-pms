@@ -149,9 +149,13 @@ export function ComplianceStoreProvider({
             certificateType: mapUiCertificateTypeToApi(payload.certificateType),
             certificateNumber: code,
             propertyId: payload.propertyId,
+            propertyTitle: prop?.propertyName ?? payload.propertyId,
+            branchId: "",
+            branchName: prop?.branch ?? "London",
             issuedDate: payload.issueDate,
             expiryDate: payload.expiryDate,
             provider: payload.relatedParty,
+            status: "Valid",
             documentName: payload.fileName,
           })
           .then((created) => {

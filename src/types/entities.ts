@@ -81,7 +81,13 @@ export interface Employee {
   branchId: string;
   branchName: string;
   startDate: string;
-  status: "Active" | "On Leave" | "Inactive";
+  jobTitle?: string;
+  firstName?: string;
+  lastName?: string;
+  lastLoginAt?: string | null;
+  branchIds?: string[];
+  allBranches?: boolean;
+  status: "Active" | "On Leave" | "Inactive" | "Invited" | "Suspended";
 }
 
 export type PropertyType = "Flat" | "House" | "HMO" | "Studio" | "Commercial";
@@ -210,6 +216,7 @@ export interface LeaseRecord {
   depositAmount: number;
   depositScheme: "DPS" | "TDS" | "MyDeposits";
   status: LeaseStatus;
+  eSignStatus?: "NONE" | "DRAFT" | "OUT_FOR_SIGNATURE" | "SIGNED" | "DECLINED" | "CANCELLED" | "EXPIRED";
 }
 
 export type LandlordStatus = "Active" | "Onboarding" | "Inactive";
@@ -221,6 +228,7 @@ export interface Landlord {
   companyName: string | null;
   email: string;
   phone: string;
+  postalAddress?: string;
   branchId: string;
   branchName: string;
   propertyCount: number;
@@ -247,6 +255,8 @@ export interface MaintenanceJob {
   reportedBy: string;
   contractorId: string | null;
   contractorName: string | null;
+  assignedUserId?: string | null;
+  assignedUserName?: string | null;
   priority: MaintenancePriority;
   status: MaintenanceStatus;
   reportedDate: string;
@@ -396,7 +406,19 @@ export interface Contractor {
 export interface DocumentFile {
   id: string;
   name: string;
-  category: "Lease Agreement" | "Compliance Certificate" | "Inspection Report" | "Landlord Contract" | "Invoice" | "Template";
+  category:
+    | "Lease Agreement"
+    | "Compliance Certificate"
+    | "Inspection Report"
+    | "Landlord Contract"
+    | "Invoice"
+    | "Template"
+    | "Tenant ID"
+    | "Passport"
+    | "Right to Rent"
+    | "Bank Details"
+    | "Signed Agreement"
+    | "Repair Photo";
   entityType: "Property" | "Tenant" | "Landlord" | "Compliance" | "System Template";
   entityReference: string;
   propertyId: string | null;
@@ -405,6 +427,9 @@ export interface DocumentFile {
   uploadedAt: string;
   fileSize: string;
   fileType: "PDF" | "DOCX" | "XLSX" | "JPG";
+  webViewUrl?: string | null;
+  ownerId?: string | null;
+  isConfidential?: boolean;
 }
 
 export interface NotificationItem {

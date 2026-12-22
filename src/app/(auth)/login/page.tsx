@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import { useForm } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
@@ -20,6 +20,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { useAuth } from "@/hooks/use-auth";
+import { apiRequest } from "@/lib/api-client";
 
 const loginSchema = z.object({
   email: z.string().email("Enter a valid email address"),
@@ -30,11 +31,35 @@ type LoginFormValues = z.infer<typeof loginSchema>;
 
 export default function LoginPage() {
   const router = useRouter();
-  const { signIn, isMockAuth } = useAuth();
+  const { signIn, completeMfa, isMockAuth, mfaRequired, mfaSetupRequired } = useAuth();
   const [showPassword, setShowPassword] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
   const [forgotOpen, setForgotOpen] = useState(false);
   const [resetEmail, setResetEmail] = useState("");
+  const [totpCode, setTotpCode] = useState("");
+  const [setupSecret, setSetupSecret] = useState<string | null>(null);
+  const [setupUri, setSetupUri] = useState<string | null>(null);
+  const [mfaSubmitting, setMfaSubmitting] = useState(false);
+  const showMfaStep = !isMockAuth && (mfaRequired || mfaSetupRequired || Boolean(setupSecret));
+
+  useEffect(() => {
+    if (isMockAuth || !mfaSetupRequired || setupSecret) return;
+    let active = true;
+    apiRequest<{ secret: string; otpauthUri: string }>("/auth/2fa")
+      .then((setup) => {
+        if (!active) return;
+        setSetupSecret(setup.secret);
+        setSetupUri(setup.otpauthUri);
+      })
+      .catch((err) => {
+        if (active) {
+          setAuthError(err instanceof Error ? err.message : "Unable to start authenticator setup.");
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, [isMockAuth, mfaSetupRequired, setupSecret]);
 
   const {
     register,
@@ -51,7 +76,15 @@ export default function LoginPage() {
   const onSubmit = async (values: LoginFormValues) => {
     setAuthError(null);
     try {
-      await signIn(values.email, values.password);
+      const result = await signIn(values.email, values.password);
+      if (!isMockAuth && (result.mfaRequired || result.mfaSetupRequired)) {
+        if (result.mfaSetupRequired) {
+          const setup = await apiRequest<{ secret: string; otpauthUri: string }>("/auth/2fa");
+          setSetupSecret(setup.secret);
+          setSetupUri(setup.otpauthUri);
+        }
+        return;
+      }
       toast.success(
         isMockAuth
           ? "Signed in via mock preview adapter"
@@ -60,6 +93,32 @@ export default function LoginPage() {
       router.push("/dashboard");
     } catch (err) {
       setAuthError(err instanceof Error ? err.message : "Unable to sign in.");
+    }
+  };
+
+  const onSubmitMfa = async (event: React.FormEvent) => {
+    event.preventDefault();
+    setAuthError(null);
+    setMfaSubmitting(true);
+    try {
+      if (mfaSetupRequired || setupSecret) {
+        await apiRequest("/auth/2fa?action=confirm", {
+          method: "POST",
+          body: { code: totpCode },
+        });
+      } else {
+        await apiRequest("/auth/2fa?action=verify", {
+          method: "POST",
+          body: { code: totpCode },
+        });
+      }
+      await completeMfa();
+      toast.success("Signed in to Premier Properties");
+      router.push("/dashboard");
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : "Unable to verify the authenticator code.");
+    } finally {
+      setMfaSubmitting(false);
     }
   };
 
@@ -88,6 +147,50 @@ export default function LoginPage() {
           <p className="mt-1.5 text-sm text-[#8A8F98]">Sign in to your account</p>
         </div>
 
+        {showMfaStep ? (
+          <form onSubmit={onSubmitMfa} className="mt-7 space-y-4" noValidate>
+            {authError && (
+              <div
+                role="alert"
+                className="rounded-lg border border-red-200 bg-red-50 px-3.5 py-2.5 text-sm text-red-700"
+              >
+                {authError}
+              </div>
+            )}
+            <p className="text-sm text-[#4B5563]">
+              {setupSecret
+                ? "Add this account to your authenticator app, then enter the 6-digit code."
+                : "Enter the 6-digit code from your authenticator app."}
+            </p>
+            {setupSecret && (
+              <div className="rounded-lg bg-[#FAF7F2] px-3 py-2 text-xs text-[#0B1F3B]">
+                <p className="font-medium">Authenticator secret</p>
+                <p className="mt-1 break-all font-mono">{setupSecret}</p>
+                {setupUri && <p className="mt-2 break-all text-[#6B7280]">{setupUri}</p>}
+              </div>
+            )}
+            <div className="space-y-1.5">
+              <Label htmlFor="login-totp">Authenticator code</Label>
+              <Input
+                id="login-totp"
+                inputMode="numeric"
+                autoComplete="one-time-code"
+                value={totpCode}
+                onChange={(e) => setTotpCode(e.target.value)}
+                className="h-12 text-[15px]"
+                placeholder="123456"
+                required
+              />
+            </div>
+            <Button
+              type="submit"
+              disabled={mfaSubmitting}
+              className="h-12 w-full rounded-lg bg-[#0B1F3B] text-base font-semibold text-white hover:bg-[#132F57]"
+            >
+              {mfaSubmitting ? "Verifying..." : "Verify and continue"}
+            </Button>
+          </form>
+        ) : (
         <form onSubmit={handleSubmit(onSubmit)} className="mt-7 space-y-4" noValidate>
           {authError && (
             <div
@@ -185,6 +288,7 @@ export default function LoginPage() {
             {isSubmitting ? "Signing In..." : "Sign In"}
           </Button>
         </form>
+        )}
 
         {/* Authorised users footer badge */}
         <div className="mt-6 flex items-center justify-center gap-2 text-sm text-[#8A8F98]">

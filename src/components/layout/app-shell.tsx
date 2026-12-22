@@ -10,7 +10,7 @@ import { useBranch } from "@/hooks/use-branch";
 
 export function AppShell({ children }: { children: React.ReactNode }) {
   const router = useRouter();
-  const { isAuthenticated, isLoading: authLoading } = useAuth();
+  const { isAuthenticated, isLoading: authLoading, mfaRequired, mfaSetupRequired } = useAuth();
 
   const {
     activeBranchName,
@@ -21,10 +21,10 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   } = useBranch();
 
   useEffect(() => {
-    if (!IS_MOCK_MODE && !authLoading && !isAuthenticated) {
+    if (!IS_MOCK_MODE && !authLoading && (!isAuthenticated || mfaRequired || mfaSetupRequired)) {
       router.replace("/login");
     }
-  }, [authLoading, isAuthenticated, router]);
+  }, [authLoading, isAuthenticated, mfaRequired, mfaSetupRequired, router]);
 
   if (!IS_MOCK_MODE && (authLoading || !isAuthenticated)) {
     return (

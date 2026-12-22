@@ -1,7 +1,17 @@
 "use client";
 
-import React, { createContext, useCallback, useContext, useMemo, useState } from "react";
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useState } from "react";
 import { useAuth } from "@/hooks/use-auth";
+import { apiRequest, IS_MOCK_MODE } from "@/lib/api-client";
+import type { Branch, Employee, Property } from "@/types/entities";
+import {
+  mapLiveAuditLog,
+  mapLiveBranch,
+  mapLiveEmployee,
+  mapLiveProperty,
+  matrixRowToPermissionCodes,
+  permissionCodesToMatrix,
+} from "@/features/administration/lib/map-live-admin";
 import { resolveCrossModulePropertyLink } from "@/features/properties/shared/resolve-property-link";
 import {
   computeBranchMetrics,
@@ -60,14 +70,14 @@ interface AdminStoreContextValue {
   auditLogs: AuditLogEntry[];
 
   // Employee actions
-  addEmployee: (input: EmployeeFormInput) => ManagedEmployee;
+  addEmployee: (input: EmployeeFormInput) => Promise<ManagedEmployee>;
   updateEmployee: (employeeId: string, input: EmployeeFormInput) => void;
   setEmployeeStatus: (employeeId: string, status: EmployeeStatus) => void;
   bulkSetEmployeeStatus: (employeeIds: string[], status: EmployeeStatus) => void;
   resetEmployeePassword: (employeeId: string) => void;
 
   // Branch & staff assignment actions
-  addBranch: (input: BranchFormInput) => ManagedBranch;
+  addBranch: (input: BranchFormInput) => Promise<ManagedBranch>;
   updateBranch: (branchId: string, input: BranchFormInput) => void;
   setBranchStatus: (branchId: string, status: BranchStatus) => void;
   assignEmployeeToBranch: (
@@ -108,11 +118,15 @@ function formatTodayDisplay(): string {
 }
 
 export function AdminStoreProvider({ children }: { children: React.ReactNode }) {
-  const { user } = useAuth();
-  const [employees, setEmployees] = useState<ManagedEmployee[]>(INITIAL_EMPLOYEES);
-  const [branches, setBranches] = useState<ManagedBranch[]>(INITIAL_BRANCHES);
+  const { user, isAuthenticated } = useAuth();
+  const [employees, setEmployees] = useState<ManagedEmployee[]>(
+    IS_MOCK_MODE ? INITIAL_EMPLOYEES : []
+  );
+  const [branches, setBranches] = useState<ManagedBranch[]>(
+    IS_MOCK_MODE ? INITIAL_BRANCHES : []
+  );
   const [branchProperties, setBranchProperties] = useState<BranchPropertyRecord[]>(
-    INITIAL_BRANCH_PROPERTIES
+    IS_MOCK_MODE ? INITIAL_BRANCH_PROPERTIES : []
   );
   const [permissionMatrix, setPermissionMatrix] = useState<RolePermissionMatrix>(() => {
     const cloned = {} as RolePermissionMatrix;
@@ -124,7 +138,72 @@ export function AdminStoreProvider({ children }: { children: React.ReactNode }) 
     });
     return cloned;
   });
-  const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>(INITIAL_AUDIT_LOGS);
+  const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>(
+    IS_MOCK_MODE ? INITIAL_AUDIT_LOGS : []
+  );
+
+  const reloadLiveAdmin = useCallback(async () => {
+    if (IS_MOCK_MODE || !isAuthenticated) return;
+
+    let liveEmployees: Employee[] = [];
+    try {
+      liveEmployees = await apiRequest<Employee[]>("/users");
+      setEmployees(liveEmployees.map(mapLiveEmployee));
+    } catch {
+      setEmployees([]);
+    }
+
+    try {
+      const liveBranches = await apiRequest<Branch[]>("/branches");
+      setBranches(
+        liveBranches.map((branch) =>
+          mapLiveBranch(
+            branch,
+            liveEmployees.find((emp) => emp.name === branch.managerName)?.id ?? ""
+          )
+        )
+      );
+    } catch {
+      setBranches([]);
+    }
+
+    try {
+      const liveProperties = await apiRequest<Property[]>("/properties");
+      setBranchProperties(liveProperties.map(mapLiveProperty));
+    } catch {
+      setBranchProperties([]);
+    }
+
+    try {
+      const roles = await apiRequest<{
+        roles: Array<{ code: string; permissions: string[] }>;
+      }>("/roles");
+      setPermissionMatrix(permissionCodesToMatrix(roles.roles));
+    } catch {
+      // Role matrix remains at the last known local copy when the caller lacks roles:view.
+    }
+
+    try {
+      const logs = await apiRequest<
+        Array<{
+          id: string;
+          action: string;
+          entityType: string;
+          entityId: string;
+          createdAt: string;
+          actor?: { fullName?: string; id?: string } | null;
+          branch?: { id?: string; name?: string } | null;
+        }>
+      >("/audit-logs", { params: { page: 1, pageSize: 100 } });
+      setAuditLogs(logs.map(mapLiveAuditLog));
+    } catch {
+      setAuditLogs([]);
+    }
+  }, [isAuthenticated]);
+
+  useEffect(() => {
+    void reloadLiveAdmin();
+  }, [reloadLiveAdmin]);
 
   const appendAudit = useCallback(
     (entry: {
@@ -158,7 +237,28 @@ export function AdminStoreProvider({ children }: { children: React.ReactNode }) 
   );
 
   const addEmployee = useCallback(
-    (input: EmployeeFormInput): ManagedEmployee => {
+    async (input: EmployeeFormInput): Promise<ManagedEmployee> => {
+      if (!IS_MOCK_MODE) {
+        const branchId = input.branchIds[0] ?? branches[0]?.id;
+        if (!branchId) {
+          throw new Error("A branch is required to create an employee");
+        }
+        const createdEmployee = await apiRequest<Employee>("/users", {
+          method: "POST",
+          body: {
+            name: `${input.firstName.trim()} ${input.lastName.trim()}`.trim(),
+            email: input.email.trim().toLowerCase(),
+            phone: input.phone.trim(),
+            role: input.role,
+            jobTitle: input.jobTitle.trim(),
+            branchId,
+            additionalBranchIds: input.allBranches ? branches.map((b) => b.id) : input.branchIds,
+            status: input.sendInvitation ? "Invited" : input.status === "Suspended" ? "Suspended" : "Active",
+          },
+        });
+        await reloadLiveAdmin();
+        return mapLiveEmployee(createdEmployee);
+      }
       const resolvedStatus: EmployeeStatus = input.sendInvitation ? "Invited" : input.status;
       const created: ManagedEmployee = {
         id: `emp-${String(Date.now()).slice(-5)}`,
@@ -189,11 +289,26 @@ export function AdminStoreProvider({ children }: { children: React.ReactNode }) 
       });
       return created;
     },
-    [appendAudit, branches]
+    [appendAudit, branches, reloadLiveAdmin]
   );
 
   const updateEmployee = useCallback(
     (employeeId: string, input: EmployeeFormInput) => {
+      if (!IS_MOCK_MODE) {
+        void apiRequest(`/users/${employeeId}`, {
+          method: "PATCH",
+          body: {
+            name: `${input.firstName.trim()} ${input.lastName.trim()}`.trim(),
+            phone: input.phone.trim(),
+            role: input.role,
+            jobTitle: input.jobTitle.trim(),
+            branchId: input.branchIds[0],
+            branchIds: input.allBranches ? branches.map((b) => b.id) : input.branchIds,
+            status: input.status === "Suspended" ? "Suspended" : input.status === "Invited" ? "Invited" : "Active",
+          },
+        }).then(() => reloadLiveAdmin());
+        return;
+      }
       const fullName = `${input.firstName.trim()} ${input.lastName.trim()}`;
       setEmployees((prev) =>
         prev.map((emp) =>
@@ -225,11 +340,18 @@ export function AdminStoreProvider({ children }: { children: React.ReactNode }) 
         details: `Updated profile, role (${ROLE_LABEL_MAP[input.role]}), and branch assignment for ${fullName}.`,
       });
     },
-    [appendAudit, branches]
+    [appendAudit, branches, reloadLiveAdmin]
   );
 
   const setEmployeeStatus = useCallback(
     (employeeId: string, status: EmployeeStatus) => {
+      if (!IS_MOCK_MODE) {
+        void apiRequest(`/users/${employeeId}`, {
+          method: "PATCH",
+          body: { status: status === "Suspended" ? "Suspended" : status === "Invited" ? "Invited" : "Active" },
+        }).then(() => reloadLiveAdmin());
+        return;
+      }
       const target = employees.find((e) => e.id === employeeId);
       if (!target) return;
 
@@ -254,7 +376,7 @@ export function AdminStoreProvider({ children }: { children: React.ReactNode }) 
         details: `Changed account status for ${getEmployeeFullName(target)} from ${target.status} to ${status}.`,
       });
     },
-    [appendAudit, branches, employees]
+    [appendAudit, branches, employees, reloadLiveAdmin]
   );
 
   const bulkSetEmployeeStatus = useCallback(
@@ -306,7 +428,26 @@ export function AdminStoreProvider({ children }: { children: React.ReactNode }) 
   );
 
   const addBranch = useCallback(
-    (input: BranchFormInput): ManagedBranch => {
+    async (input: BranchFormInput): Promise<ManagedBranch> => {
+      if (!IS_MOCK_MODE) {
+        const manager = employees.find((e) => e.id === input.managerEmployeeId);
+        const createdBranch = await apiRequest<Branch>("/branches", {
+          method: "POST",
+          body: {
+            name: input.name.trim(),
+            code: input.code.trim().toUpperCase(),
+            address: input.address.trim(),
+            postcode: "SW1A 1AA",
+            phone: input.phone.trim(),
+            email: input.email.trim().toLowerCase(),
+            managerName: manager ? `${manager.firstName} ${manager.lastName}` : "Unassigned",
+            managerUserId: input.managerEmployeeId || null,
+            status: input.status,
+          },
+        });
+        await reloadLiveAdmin();
+        return mapLiveBranch(createdBranch, input.managerEmployeeId);
+      }
       const code = input.code.trim().toUpperCase();
       const id = `br-${code.toLowerCase().replace(/[^a-z0-9]/g, "")}-${String(Date.now()).slice(-3)}`;
       const created: ManagedBranch = {
@@ -354,11 +495,28 @@ export function AdminStoreProvider({ children }: { children: React.ReactNode }) 
       });
       return created;
     },
-    [appendAudit]
+    [appendAudit, employees, reloadLiveAdmin]
   );
 
   const updateBranch = useCallback(
     (branchId: string, input: BranchFormInput) => {
+      if (!IS_MOCK_MODE) {
+        const manager = employees.find((e) => e.id === input.managerEmployeeId);
+        void apiRequest(`/branches/${branchId}`, {
+          method: "PATCH",
+          body: {
+            name: input.name.trim(),
+            code: input.code.trim().toUpperCase(),
+            address: input.address.trim(),
+            phone: input.phone.trim(),
+            email: input.email.trim().toLowerCase(),
+            managerName: manager ? `${manager.firstName} ${manager.lastName}` : "Unassigned",
+            managerUserId: input.managerEmployeeId || null,
+            status: input.status,
+          },
+        }).then(() => reloadLiveAdmin());
+        return;
+      }
       const code = input.code.trim().toUpperCase();
       const shortName = deriveShortName(input.name);
       setBranches((prev) =>
@@ -400,7 +558,7 @@ export function AdminStoreProvider({ children }: { children: React.ReactNode }) 
         details: `Updated office details, contact information, and manager for ${input.name.trim()}.`,
       });
     },
-    [appendAudit]
+    [appendAudit, employees, reloadLiveAdmin]
   );
 
   const setBranchStatus = useCallback(
@@ -527,6 +685,17 @@ export function AdminStoreProvider({ children }: { children: React.ReactNode }) 
         [role]: nextPermissions,
       }));
 
+      if (!IS_MOCK_MODE) {
+        void apiRequest("/roles", {
+          method: "POST",
+          body: {
+            roleCode: role,
+            permissionCodes: matrixRowToPermissionCodes(nextPermissions),
+          },
+        }).then(() => reloadLiveAdmin());
+        return;
+      }
+
       appendAudit({
         action: "Permission Changed",
         record: `Role Matrix: ${ROLE_LABEL_MAP[role]}`,
@@ -536,7 +705,7 @@ export function AdminStoreProvider({ children }: { children: React.ReactNode }) 
         details: `Saved updated module permissions for the ${ROLE_LABEL_MAP[role]} role in frontend preview state.`,
       });
     },
-    [appendAudit]
+    [appendAudit, reloadLiveAdmin]
   );
 
   const getBranchById = useCallback(

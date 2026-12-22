@@ -23,12 +23,13 @@ export async function getStorageProvider(
 
   if (driveConn?.status === "CONNECTED" && driveConn.tokenSecretRef) {
     try {
-      const tokenPayload = JSON.parse(decryptSensitive(driveConn.tokenSecretRef)) as {
-        accessToken?: string;
-      };
-      if (tokenPayload.accessToken) {
+      const { getLiveDriveAccessToken } = await import(
+        "@/server/integrations/storage/google-drive-oauth"
+      );
+      const accessToken = await getLiveDriveAccessToken(companyId);
+      if (accessToken) {
         return new GoogleDriveStorageProvider({
-          accessToken: tokenPayload.accessToken,
+          accessToken,
           sharedDriveId: process.env.GOOGLE_DRIVE_SHARED_DRIVE_ID || undefined,
           rootFolderId: process.env.GOOGLE_DRIVE_ROOT_FOLDER_ID || undefined,
         });

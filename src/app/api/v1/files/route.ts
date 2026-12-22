@@ -9,6 +9,7 @@ import {
   listDocuments,
   MAX_PDF_BYTES,
 } from "@/server/modules/documents/documents.service";
+import { resolveOwnerFolderId } from "@/server/modules/documents/folder-tree";
 
 export const GET = withApiHandler(async (request) => {
   const ctx = await requireAuth(request);
@@ -42,11 +43,22 @@ export const POST = withApiHandler(async (request, _ctx, requestId) => {
 
     const buffer = Buffer.from(await file.arrayBuffer());
     const storage = await getStorageProvider(ctx.companyId);
+    const propertyId = (form.get("propertyId") as string | null) ?? null;
+    const ownerId = (form.get("ownerId") as string | null) ?? null;
+    const entityType = (form.get("entityType") as string | null) ?? "Property";
+    const folderId =
+      (form.get("folderId") as string | null) ??
+      (await resolveOwnerFolderId({
+        companyId: ctx.companyId,
+        ownerType: entityType,
+        ownerId,
+        propertyId,
+      }));
     const uploaded = await storage.upload({
       fileName: file.name,
       mimeType: file.type,
       buffer,
-      folderId: (form.get("folderId") as string | null) ?? undefined,
+      folderId: folderId ?? undefined,
     });
 
     const ext = file.name.split(".").pop()?.toUpperCase();
@@ -62,11 +74,15 @@ export const POST = withApiHandler(async (request, _ctx, requestId) => {
       createDocumentMetadataSchema.parse({
         name: (form.get("name") as string | null) ?? file.name,
         category: (form.get("category") as string | null) ?? "Lease Agreement",
-        entityType: (form.get("entityType") as string | null) ?? "Property",
-        ownerId: (form.get("ownerId") as string | null) ?? null,
+        entityType,
+        ownerId,
         entityReference: (form.get("entityReference") as string | null) ?? "",
-        propertyId: (form.get("propertyId") as string | null) ?? null,
-        branchId: form.get("branchId") as string,
+        propertyId,
+        branchId:
+          (form.get("branchId") as string | null) ||
+          (ctx.primaryBranchId && ctx.primaryBranchId !== "all"
+            ? ctx.primaryBranchId
+            : ctx.allowedBranchIds[0]),
         fileSize: `${Math.max(1, Math.round(file.size / 1024))} KB`,
         sizeBytes: file.size,
         fileType,

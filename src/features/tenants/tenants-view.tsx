@@ -66,7 +66,7 @@ const PAGE_SIZE = 5;
 export function TenantsView() {
   const router = useRouter();
   const { can } = usePermissions();
-  const { tenants, archiveTenant } = useTenantsStore();
+  const { tenants, tenantsReady, archiveTenant } = useTenantsStore();
 
   const canWriteTenants = can("tenants:write");
 
@@ -271,6 +271,10 @@ export function TenantsView() {
     );
     toast.success(`Downloaded ${docName} (Mock preview)`);
   };
+
+  if (!tenantsReady) {
+    return <p className="text-sm text-[#6B7280]">Loading tenants...</p>;
+  }
 
   return (
     <div className="space-y-6">

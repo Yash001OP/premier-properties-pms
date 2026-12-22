@@ -10,10 +10,7 @@ import type {
   UploadInput,
 } from "./types";
 
-/**
- * Local development fallback provider when Google Drive OAuth / GCS / Spaces
- * credentials are not configured in .env yet.
- */
+
 export class LocalDevStorageProvider implements DocumentStorageProvider {
   public readonly providerName = "LOCAL_DEV" as const;
   private readonly baseDir = path.join(process.cwd(), ".local-storage");
@@ -36,7 +33,7 @@ export class LocalDevStorageProvider implements DocumentStorageProvider {
       mimeType: input.mimeType,
       sizeBytes: input.buffer.length,
       checksum,
-      webViewUrl: `/api/v1/files/${fileId}/download`,
+      webViewUrl: `/api/v1/files/${encodeURIComponent(fileId)}/download`,
     };
   }
 
@@ -48,7 +45,7 @@ export class LocalDevStorageProvider implements DocumentStorageProvider {
       mimeType: "application/octet-stream",
       sizeBytes: stat.size,
       checksum: "",
-      webViewUrl: `/api/v1/files/${providerFileId}/download`,
+      webViewUrl: `/api/v1/files/${encodeURIComponent(providerFileId)}/download`,
     };
   }
 
@@ -65,10 +62,7 @@ export class LocalDevStorageProvider implements DocumentStorageProvider {
   }
 }
 
-/**
- * Optional Google Cloud Storage adapter stub (Blueprint Section 8).
- * Activated only when GCS_BUCKET is explicitly configured.
- */
+
 export class GoogleCloudStorageProvider implements DocumentStorageProvider {
   public readonly providerName = "GCS" as const;
 
@@ -116,9 +110,7 @@ export class GoogleCloudStorageProvider implements DocumentStorageProvider {
   }
 }
 
-/**
- * Optional DigitalOcean Spaces (S3-compatible) adapter stub (Blueprint Section 8).
- */
+
 export class DigitalOceanSpacesProvider implements DocumentStorageProvider {
   public readonly providerName = "DO_SPACES" as const;
 

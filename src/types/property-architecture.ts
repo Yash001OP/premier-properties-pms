@@ -12,21 +12,13 @@ import type {
   Tenant,
 } from "./entities";
 
-/**
- * Provisional frontend view-models for Phase 1 Property Architecture Restructuring
- * (Option A: One canonical RentableProperty record per rentable address).
- *
- * IMPORTANT:
- * - These are frontend view-models only; no backend database schema or API contract is assumed.
- * - Legacy source fixtures remain untouched for full reversibility.
- */
-
 export type DataProvenance =
   | "original_mock_entity"
   | "generated_list_fixture"
   | "helper_generated_demo"
   | "derived_from_parent_unit_count"
-  | "session_preview";
+  | "session_preview"
+  | "api_record";
 
 export type RecordScope = "property" | "building" | "system" | "unconfirmed";
 

@@ -3,7 +3,7 @@ import {
   createPasswordResetRequest,
   signInWithPassword,
 } from "@/server/auth/auth.service";
-import { SESSION_COOKIE_NAME, SESSION_TTL_MS } from "@/server/auth/session";
+import { SESSION_COOKIE_NAME, SESSION_TTL_MS, sessionCookieSecure } from "@/server/auth/session";
 import { getClientIp, ok, parseJsonBody, withApiHandler } from "@/server/http/response";
 import { assertRateLimit } from "@/server/utils/rate-limit";
 
@@ -30,6 +30,7 @@ export const POST = withApiHandler(async (request, _ctx, requestId) => {
   const response = ok({
     user: result.user,
     mfaRequired: result.mfaRequired,
+    mfaSetupRequired: result.mfaSetupRequired,
     permissions: result.permissions,
     allowedBranchIds: result.allowedBranchIds,
     isAllBranches: result.isAllBranches,
@@ -39,7 +40,7 @@ export const POST = withApiHandler(async (request, _ctx, requestId) => {
   response.cookies.set(SESSION_COOKIE_NAME, result.token, {
     httpOnly: true,
     sameSite: "lax",
-    secure: process.env.NODE_ENV === "production",
+    secure: sessionCookieSecure(),
     path: "/",
     maxAge: Math.floor(SESSION_TTL_MS / 1000),
   });

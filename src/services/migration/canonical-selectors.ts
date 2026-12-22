@@ -660,6 +660,7 @@ export function getManifestCountsByProvenance(
     helper_generated_demo: 0,
     derived_from_parent_unit_count: 0,
     session_preview: 0,
+    api_record: 0,
   };
   for (const entry of store.manifest.entries) {
     counts[entry.provenance] += 1;

@@ -16,6 +16,7 @@ import { recordAuditLog } from "@/server/audit/audit.service";
 import { NotFoundError } from "@/server/http/errors";
 import { formatDateOnly, toNumber } from "@/server/modules/common/mappers";
 import { encryptSensitive } from "@/server/utils/crypto";
+import { enqueueEntityFolderTree } from "@/server/modules/documents/folder-tree";
 import type { Landlord } from "@/types/entities";
 
 export const createLandlordSchema = z.object({
@@ -85,6 +86,7 @@ export function mapLandlordDto(l: LandlordWithRelations): Landlord {
     companyName: l.companyName,
     email: l.email,
     phone: l.phone,
+    postalAddress: l.postalAddress,
     branchId: l.branchId,
     branchName: l.branch.name,
     propertyCount: l._count.properties,
@@ -186,6 +188,15 @@ export async function createLandlord(
     return ll;
   });
 
+  await enqueueEntityFolderTree({
+    companyId: ctx.companyId,
+    ownerType: "LANDLORD",
+    ownerId: created.id,
+    code: created.code,
+    name: created.name,
+    createdByUserId: ctx.userId,
+  });
+
   return mapLandlordDto(created);
 }
 
@@ -251,4 +262,21 @@ export async function updateLandlord(
   });
 
   return mapLandlordDto(updated);
+}
+
+export async function getLandlordById(
+  ctx: AuthContext,
+  id: string
+): Promise<Landlord> {
+  assertPermission(ctx, "landlords:view");
+  const landlord = await prisma.landlord.findFirst({
+    where: { id, companyId: ctx.companyId, deletedAt: null },
+    include: {
+      branch: true,
+      _count: { select: { properties: { where: { deletedAt: null } } } },
+    },
+  });
+  if (!landlord) throw new NotFoundError("Landlord");
+  assertBranchAccess(ctx, landlord.branchId);
+  return mapLandlordDto(landlord);
 }

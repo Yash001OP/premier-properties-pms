@@ -318,9 +318,30 @@ export async function queueReportExport(
     },
   });
 
+  const { enqueueBackgroundJob } = await import("@/server/queue/queues");
+  await enqueueBackgroundJob(job.id);
+
   return {
     jobId: job.id,
     status: job.status,
     jobType: job.jobType,
+  };
+}
+
+export async function getExportJob(ctx: AuthContext, jobId: string) {
+  assertPermission(ctx, "reports:export");
+  const job = await prisma.backgroundJob.findFirst({
+    where: { id: jobId, companyId: ctx.companyId },
+  });
+  if (!job) {
+    const { NotFoundError } = await import("@/server/http/errors");
+    throw new NotFoundError("Export job");
+  }
+  return {
+    jobId: job.id,
+    status: job.status,
+    jobType: job.jobType,
+    result: job.resultJson,
+    lastError: job.lastError,
   };
 }

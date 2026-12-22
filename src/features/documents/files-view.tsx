@@ -36,7 +36,9 @@ import { RoleGuard } from "@/components/shared/role-guard";
 import {
   exportRowsToCsv,
   triggerMockPdfDownload,
+  triggerUrlFileDownload,
 } from "@/features/properties/shared/download-helper";
+import { IS_MOCK_MODE } from "@/lib/api-client";
 import { SafePropertyLink } from "@/features/properties/shared/safe-property-link";
 import {
   FilesModuleTabs,
@@ -87,8 +89,13 @@ function FilesViewContent() {
   const { user } = useAuth();
   const { can } = usePermissions();
   const canWriteFiles = can("files:write");
-  const { accessibleBranches, canAccessAllBranches, hasBranchAssignment, activeBranchName } =
-    useBranch();
+  const {
+    accessibleBranches,
+    canAccessAllBranches,
+    hasBranchAssignment,
+    activeBranchName,
+    activeBranchId,
+  } = useBranch();
   const {
     files,
     kpis,
@@ -289,15 +296,25 @@ function FilesViewContent() {
   };
 
   const handleDownloadSingle = (file: FileRepositoryRecord) => {
-    triggerMockPdfDownload(file.fileName, file.fileName, [
-      `Document Ref: ${file.documentRef}`,
-      `Type: ${file.fileType}`,
-      `Linked To: ${file.linkedLabel}`,
-      `Branch: ${file.branch}`,
-      `Uploaded On: ${file.uploadedOn} by ${file.uploadedBy}`,
-      `Access: ${file.accessRoles.join(", ")}`,
-    ]);
-    toast.success(`Downloaded ${file.fileName} (Mock preview)`);
+    if (file.previewUrl) {
+      void triggerUrlFileDownload(file.previewUrl, file.fileName)
+        .then(() => toast.success(`Downloaded ${file.fileName}`))
+        .catch(() => toast.error(`Unable to download ${file.fileName}`));
+      return;
+    }
+    if (IS_MOCK_MODE) {
+      triggerMockPdfDownload(file.fileName, file.fileName, [
+        `Document Ref: ${file.documentRef}`,
+        `Type: ${file.fileType}`,
+        `Linked To: ${file.linkedLabel}`,
+        `Branch: ${file.branch}`,
+        `Uploaded On: ${file.uploadedOn} by ${file.uploadedBy}`,
+        `Access: ${file.accessRoles.join(", ")}`,
+      ]);
+      toast.success(`Downloaded ${file.fileName} (Mock preview)`);
+      return;
+    }
+    toast.error(`Unable to download ${file.fileName}`);
   };
 
   const handleBulkExportIndex = () => {
@@ -846,7 +863,13 @@ function FilesViewContent() {
             allowedBranches={allowedBranchNames}
             onUpload={(payload) => {
               if (!canWriteFiles) return;
-              uploadFile(payload);
+              uploadFile({
+                ...payload,
+                branchId:
+                  activeBranchId !== "all"
+                    ? activeBranchId
+                    : accessibleBranches[0]?.id,
+              });
             }}
           />
 

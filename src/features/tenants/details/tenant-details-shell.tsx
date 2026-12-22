@@ -42,6 +42,7 @@ export function TenantDetailsShell({ tenantId }: { tenantId: string }) {
   const canManageAgreement = can("files:write");
   const {
     getTenantById,
+    tenantsReady,
     updateTenantProfile,
     upsertTenancyAgreement,
     removeTenancyAgreement,
@@ -66,7 +67,12 @@ export function TenantDetailsShell({ tenantId }: { tenantId: string }) {
     status: (tenant?.status ?? "Active") as TenantRecordStatus,
   });
 
-  if (!tenant) return null;
+  if (!tenantsReady) {
+    return <p className="text-sm text-[#6B7280]">Loading tenant...</p>;
+  }
+  if (!tenant) {
+    return <p className="text-sm text-[#6B7280]">Tenant not found.</p>;
+  }
 
   const baseHref = `/tenants/${tenant.id}`;
   const tabs = [
@@ -138,13 +144,13 @@ export function TenantDetailsShell({ tenantId }: { tenantId: string }) {
     toast.success(`Downloaded ${doc.name} (Mock preview)`);
   };
 
-  const handleSaveEdit = (e: React.FormEvent) => {
+  const handleSaveEdit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!formState.firstName.trim() || !formState.lastName.trim()) {
       toast.error("First name and last name are required");
       return;
     }
-    updateTenantProfile(tenant.id, formState);
+    await updateTenantProfile(tenant.id, formState);
 
     if (canManageAgreement) {
       if (editAgreementDraft) {

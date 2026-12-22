@@ -87,7 +87,7 @@ export function TopNavbar() {
 
   useEffect(() => {
     notificationsService.list().then(setNotifications).catch(() => {});
-  }, []);
+  }, [pathname]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {

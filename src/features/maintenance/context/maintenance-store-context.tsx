@@ -1,21 +1,40 @@
 "use client";
 
-import React, { createContext, useCallback, useContext, useState } from "react";
+import React, { createContext, useCallback, useContext, useEffect, useState } from "react";
+import { IS_MOCK_MODE } from "@/lib/api-client";
+import { useBranch } from "@/hooks/use-branch";
 import {
+  financeService,
+  maintenanceService,
+  propertiesService,
+  unitsService,
+} from "@/services/api";
+import {
+  CONTRACTORS_DIRECTORY,
   INITIAL_MAINTENANCE_JOBS,
+  INTERNAL_STAFF_DIRECTORY,
   MAINTENANCE_PROPERTIES,
   formatCurrentTimestamp,
   formatCurrencyGbp,
   formatShortUkDate,
   getAssigneeDisplayName,
+  type ContractorDirectoryEntry,
+  type InternalStaffEntry,
   type MaintenanceAssignee,
   type MaintenanceJobRecord,
   type MaintenanceJobStatus,
   type MaintenancePhotoItem,
   type MaintenancePriority,
+  type MaintenancePropertyOption,
   type MaintenanceSource,
   type PaymentResponsibility,
 } from "@/features/maintenance/data/maintenance-module-data";
+import {
+  mapApiContractor,
+  mapApiJobToRecord,
+  mapApiProperties,
+  mapApiStaff,
+} from "@/features/maintenance/lib/map-api-maintenance";
 
 export interface CreateMaintenanceJobPayload {
   propertyId: string;
@@ -48,14 +67,18 @@ export interface AttachInvoicePayload {
 
 interface MaintenanceStoreContextValue {
   jobs: MaintenanceJobRecord[];
+  jobsReady: boolean;
+  properties: MaintenancePropertyOption[];
+  contractors: ContractorDirectoryEntry[];
+  staff: InternalStaffEntry[];
   getJobById: (jobId: string) => MaintenanceJobRecord | undefined;
-  createJob: (payload: CreateMaintenanceJobPayload) => MaintenanceJobRecord;
-  assignJob: (jobId: string, payload: AssignJobPayload) => void;
-  startWork: (jobId: string) => void;
-  markWorkCompleted: (jobId: string, completedBy?: string) => void;
-  attachInvoice: (jobId: string, payload: AttachInvoicePayload) => void;
+  createJob: (payload: CreateMaintenanceJobPayload) => Promise<MaintenanceJobRecord>;
+  assignJob: (jobId: string, payload: AssignJobPayload) => Promise<void>;
+  startWork: (jobId: string) => Promise<void>;
+  markWorkCompleted: (jobId: string, completedBy?: string) => Promise<void>;
+  attachInvoice: (jobId: string, payload: AttachInvoicePayload) => Promise<void>;
   toggleInvoiceRequired: (jobId: string, required: boolean) => void;
-  completeJobFinal: (jobId: string) => void;
+  completeJobFinal: (jobId: string) => Promise<void>;
   addJobPhotos: (
     jobId: string,
     category: "before" | "after",
@@ -74,7 +97,60 @@ export function MaintenanceStoreProvider({
 }: {
   children: React.ReactNode;
 }) {
-  const [jobs, setJobs] = useState<MaintenanceJobRecord[]>(INITIAL_MAINTENANCE_JOBS);
+  const { activeBranchId, hasBranchAssignment } = useBranch();
+  const [jobs, setJobs] = useState<MaintenanceJobRecord[]>(
+    IS_MOCK_MODE ? INITIAL_MAINTENANCE_JOBS : []
+  );
+  const [jobsReady, setJobsReady] = useState(IS_MOCK_MODE);
+  const [properties, setProperties] = useState<MaintenancePropertyOption[]>(
+    IS_MOCK_MODE ? MAINTENANCE_PROPERTIES : []
+  );
+  const [contractors, setContractors] = useState<ContractorDirectoryEntry[]>(
+    IS_MOCK_MODE ? CONTRACTORS_DIRECTORY : []
+  );
+  const [staff, setStaff] = useState<InternalStaffEntry[]>(
+    IS_MOCK_MODE ? INTERNAL_STAFF_DIRECTORY : []
+  );
+
+  const reloadLive = useCallback(async () => {
+    if (IS_MOCK_MODE) return;
+    const branchId = activeBranchId === "all" ? undefined : activeBranchId;
+    const [liveJobs, liveProperties, liveUnits, liveContractors, liveStaff] = await Promise.all([
+      maintenanceService.list(branchId),
+      propertiesService.list(branchId),
+      unitsService.list(branchId),
+      financeService.listContractors(),
+      maintenanceService.listStaff(branchId),
+    ]);
+    setJobs(liveJobs.map((job) => mapApiJobToRecord(job, liveProperties.find((p) => p.id === job.propertyId))));
+    setProperties(mapApiProperties(liveProperties, liveUnits));
+    setContractors(liveContractors.map(mapApiContractor));
+    setStaff(liveStaff.map(mapApiStaff));
+  }, [activeBranchId]);
+
+  useEffect(() => {
+    if (IS_MOCK_MODE || !hasBranchAssignment) {
+      if (IS_MOCK_MODE) setJobsReady(true);
+      return;
+    }
+    let active = true;
+    setJobsReady(false);
+    reloadLive()
+      .catch(() => {
+        if (active) {
+          setJobs([]);
+          setProperties([]);
+          setContractors([]);
+          setStaff([]);
+        }
+      })
+      .finally(() => {
+        if (active) setJobsReady(true);
+      });
+    return () => {
+      active = false;
+    };
+  }, [hasBranchAssignment, reloadLive]);
 
   const getJobById = useCallback(
     (jobId: string) => {
@@ -90,7 +166,31 @@ export function MaintenanceStoreProvider({
   );
 
   const createJob = useCallback(
-    (payload: CreateMaintenanceJobPayload): MaintenanceJobRecord => {
+    async (payload: CreateMaintenanceJobPayload): Promise<MaintenanceJobRecord> => {
+      if (!IS_MOCK_MODE) {
+        const created = await maintenanceService.create({
+          title: payload.issueTitle.trim(),
+          description: payload.issueDescription.trim(),
+          propertyId: payload.propertyId,
+          unitCode: payload.unitName ?? null,
+          reportedBy: "Staff",
+          contractorId:
+            payload.assignee?.assigneeType === "Contractor" ? payload.assignee.id : null,
+          assignedUserId:
+            payload.assignee?.assigneeType === "Internal Staff" ? payload.assignee.id : null,
+          priority: payload.priority,
+          status: payload.assignee ? "Assigned" : "Open",
+          estimatedCost: payload.estimatedCost ?? 0,
+          paymentResponsibility:
+            payload.paymentResponsibility === "Landlord Deduction"
+              ? "DEDUCT_FROM_LL"
+              : payload.paymentResponsibility === "Agency"
+              ? "PP_PAYS"
+              : "TBC",
+        });
+        await reloadLive();
+        return mapApiJobToRecord(created);
+      }
       const nextNum = 129 + jobs.length;
       const ticketId = `MJ-${String(nextNum).padStart(4, "0")}`;
       const id = ticketId.toLowerCase();
@@ -168,10 +268,21 @@ export function MaintenanceStoreProvider({
       setJobs((prev) => [record, ...prev]);
       return record;
     },
-    [jobs.length]
+    [jobs.length, reloadLive]
   );
 
-  const assignJob = useCallback((jobId: string, payload: AssignJobPayload) => {
+  const assignJob = useCallback(async (jobId: string, payload: AssignJobPayload) => {
+    if (!IS_MOCK_MODE) {
+      await maintenanceService.update(jobId, {
+        contractorId: payload.assignee.assigneeType === "Contractor" ? payload.assignee.id : null,
+        assignedUserId:
+          payload.assignee.assigneeType === "Internal Staff" ? payload.assignee.id : null,
+        estimatedCost: payload.estimatedCost ?? undefined,
+        status: "Assigned",
+      });
+      await reloadLive();
+      return;
+    }
     const timestamp = formatCurrentTimestamp();
     setJobs((prev) =>
       prev.map((job) => {
@@ -209,9 +320,14 @@ export function MaintenanceStoreProvider({
         };
       })
     );
-  }, []);
+  }, [reloadLive]);
 
-  const startWork = useCallback((jobId: string) => {
+  const startWork = useCallback(async (jobId: string) => {
+    if (!IS_MOCK_MODE) {
+      await maintenanceService.updateStatus(jobId, "In Progress");
+      await reloadLive();
+      return;
+    }
     const timestamp = formatCurrentTimestamp();
     setJobs((prev) =>
       prev.map((job) => {
@@ -235,9 +351,14 @@ export function MaintenanceStoreProvider({
         };
       })
     );
-  }, []);
+  }, [reloadLive]);
 
-  const markWorkCompleted = useCallback((jobId: string, completedBy?: string) => {
+  const markWorkCompleted = useCallback(async (jobId: string, completedBy?: string) => {
+    if (!IS_MOCK_MODE) {
+      await maintenanceService.updateStatus(jobId, "Awaiting Parts");
+      await reloadLive();
+      return;
+    }
     const timestamp = formatCurrentTimestamp();
     setJobs((prev) =>
       prev.map((job) => {
@@ -276,14 +397,17 @@ export function MaintenanceStoreProvider({
         };
       })
     );
-  }, []);
+  }, [reloadLive]);
 
-  /**
-   * MANDATORY BUSINESS RULE (#10):
-   * Uploading a contractor invoice MUST NOT automatically mark the job as Completed.
-   * Also NEVER overwrites estimatedCost.
-   */
-  const attachInvoice = useCallback((jobId: string, payload: AttachInvoicePayload) => {
+  const attachInvoice = useCallback(async (jobId: string, payload: AttachInvoicePayload) => {
+    if (!IS_MOCK_MODE) {
+      await maintenanceService.update(jobId, {
+        finalInvoiceAmount: payload.finalAmount,
+        status: "Awaiting Parts",
+      });
+      await reloadLive();
+      return;
+    }
     const timestamp = formatCurrentTimestamp();
     setJobs((prev) =>
       prev.map((job) => {
@@ -320,7 +444,7 @@ export function MaintenanceStoreProvider({
         };
       })
     );
-  }, []);
+  }, [reloadLive]);
 
   const toggleInvoiceRequired = useCallback((jobId: string, required: boolean) => {
     const timestamp = formatCurrentTimestamp();
@@ -352,7 +476,12 @@ export function MaintenanceStoreProvider({
     );
   }, []);
 
-  const completeJobFinal = useCallback((jobId: string) => {
+  const completeJobFinal = useCallback(async (jobId: string) => {
+    if (!IS_MOCK_MODE) {
+      await maintenanceService.updateStatus(jobId, "Completed");
+      await reloadLive();
+      return;
+    }
     const timestamp = formatCurrentTimestamp();
     setJobs((prev) =>
       prev.map((job) => {
@@ -380,7 +509,7 @@ export function MaintenanceStoreProvider({
         };
       })
     );
-  }, []);
+  }, [reloadLive]);
 
   const addJobPhotos = useCallback(
     (
@@ -459,6 +588,10 @@ export function MaintenanceStoreProvider({
     <MaintenanceStoreContext.Provider
       value={{
         jobs,
+        jobsReady,
+        properties,
+        contractors,
+        staff,
         getJobById,
         createJob,
         assignJob,

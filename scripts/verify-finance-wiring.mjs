@@ -1,3 +1,4 @@
+import { signInLive } from "./lib/live-auth.mjs";
 const BASE = process.env.APP_BASE_URL ?? "http://localhost:3000";
 const API = `${BASE}/api/v1`;
 
@@ -23,14 +24,7 @@ function getSetCookie(res) {
 }
 
 async function signIn(email, password) {
-  const { res, json } = await request("/auth/sign-in", {
-    method: "POST",
-    body: { email, password },
-  });
-  if (!res.ok) {
-    throw new Error(`Sign-in failed for ${email}: ${res.status} ${JSON.stringify(json)}`);
-  }
-  return getSetCookie(res);
+  return signInLive({ apiBase: API, email, password, request: typeof jsonRequest === "function" ? jsonRequest : request });
 }
 
 function assert(condition, message) {

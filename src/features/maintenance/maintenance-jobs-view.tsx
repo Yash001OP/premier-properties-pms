@@ -33,10 +33,7 @@ import {
 } from "@/features/maintenance/components/maintenance-badges";
 import { useMaintenanceStore } from "@/features/maintenance/context/maintenance-store-context";
 import {
-  CONTRACTORS_DIRECTORY,
-  INTERNAL_STAFF_DIRECTORY,
   MAINTENANCE_BRANCHES,
-  MAINTENANCE_PROPERTIES,
   formatCurrencyGbp,
   getAssigneeDisplayName,
   type MaintenanceJobRecord,
@@ -147,7 +144,7 @@ function SortHeaderButton({
 
 export function MaintenanceJobsView() {
   const router = useRouter();
-  const { jobs } = useMaintenanceStore();
+  const { jobs, jobsReady, contractors, properties, staff } = useMaintenanceStore();
 
   const [activeTab, setActiveTab] = useState<StatusTabValue>("All");
   const [searchQuery, setSearchQuery] = useState("");
@@ -163,11 +160,11 @@ export function MaintenanceJobsView() {
 
   const assigneeOptions = useMemo(() => {
     const names = [
-      ...CONTRACTORS_DIRECTORY.map((c) => c.companyName),
-      ...INTERNAL_STAFF_DIRECTORY.map((s) => s.employeeName),
+      ...contractors.map((c) => c.companyName),
+      ...staff.map((s) => s.employeeName),
     ];
     return Array.from(new Set(names));
-  }, []);
+  }, [contractors, staff]);
 
   const statusCounts = useMemo(() => {
     const counts: Record<StatusTabValue, number> = {
@@ -339,6 +336,10 @@ export function MaintenanceJobsView() {
     return sortDirection === "asc" ? "ascending" : "descending";
   };
 
+  if (!jobsReady) {
+    return <p className="text-sm text-[#6B7280]">Loading maintenance jobs...</p>;
+  }
+
   return (
     <RoleGuard requiredPermission="maintenance:view">
       <div className="space-y-5">
@@ -474,7 +475,7 @@ export function MaintenanceJobsView() {
                 className={selectClass}
               >
                 <option value="All">All Properties</option>
-                {MAINTENANCE_PROPERTIES.map((prop) => (
+                {properties.map((prop) => (
                   <option key={prop.propertyId} value={prop.propertyId}>
                     {prop.propertyName}
                   </option>

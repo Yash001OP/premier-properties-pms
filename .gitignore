@@ -44,3 +44,4 @@ next-env.d.ts
 /unslop/
 # Local dev document storage fallback
 /.local-storage/
+/scripts/.2fa-secrets.json

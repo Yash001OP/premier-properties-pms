@@ -158,9 +158,13 @@ export function LandlordDocumentsView({ landlordId }: { landlordId: string }) {
         category: categoryToUpload,
         fileSize: formatFileSize(fileToUpload.size),
         notes: notesToSave,
+        file: fileToUpload,
+        previewUrl: fileToUpload.type.startsWith("image/")
+          ? URL.createObjectURL(fileToUpload)
+          : null,
       });
       setUploadProgress(100);
-      toast.success(`Uploaded ${fileToUpload.name} (Mock preview)`);
+      toast.success(`Uploaded ${fileToUpload.name}`);
       window.setTimeout(() => {
         setUploadProgress(null);
         setSelectedFile(null);

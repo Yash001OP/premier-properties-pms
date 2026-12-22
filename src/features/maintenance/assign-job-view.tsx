@@ -16,8 +16,6 @@ import {
 } from "@/features/maintenance/components/maintenance-badges";
 import { useMaintenanceStore } from "@/features/maintenance/context/maintenance-store-context";
 import {
-  CONTRACTORS_DIRECTORY,
-  INTERNAL_STAFF_DIRECTORY,
   getAssigneeDisplayName,
   type MaintenanceAssignee,
   type MaintenanceAssigneeType,
@@ -27,14 +25,14 @@ import { cn } from "@/lib/utils";
 export function AssignJobView({ jobId }: { jobId: string }) {
   const router = useRouter();
   const { can } = usePermissions();
-  const { getJobById, assignJob } = useMaintenanceStore();
+  const { getJobById, assignJob, contractors, staff, jobsReady } = useMaintenanceStore();
   const job = getJobById(jobId);
 
   const [assignType, setAssignType] = useState<MaintenanceAssigneeType>(
     job?.assignee?.assigneeType ?? "Contractor"
   );
   const [assigneeId, setAssigneeId] = useState<string>(
-    job?.assignee?.id ?? CONTRACTORS_DIRECTORY[0].id
+    job?.assignee?.id ?? contractors[0]?.id ?? ""
   );
   const [estimatedCost, setEstimatedCost] = useState<string>(
     job?.estimatedCost !== null && job?.estimatedCost !== undefined
@@ -47,15 +45,19 @@ export function AssignJobView({ jobId }: { jobId: string }) {
   const options: MaintenanceAssignee[] = useMemo(
     () =>
       assignType === "Contractor"
-        ? CONTRACTORS_DIRECTORY
-        : INTERNAL_STAFF_DIRECTORY,
-    [assignType]
+        ? contractors
+        : staff,
+    [assignType, contractors, staff]
   );
 
   const selectedAssignee = useMemo(
     () => options.find((opt) => opt.id === assigneeId) ?? null,
     [options, assigneeId]
   );
+
+  if (!jobsReady) {
+    return <p className="text-sm text-[#6B7280]">Loading maintenance job...</p>;
+  }
 
   if (!job) {
     return (
@@ -97,13 +99,13 @@ export function AssignJobView({ jobId }: { jobId: string }) {
     setAssignType(nextType);
     const first =
       nextType === "Contractor"
-        ? CONTRACTORS_DIRECTORY[0].id
-        : INTERNAL_STAFF_DIRECTORY[0].id;
+        ? contractors[0]?.id ?? ""
+        : staff[0]?.id ?? "";
     setAssigneeId(first);
     setError(null);
   };
 
-  const handleConfirm = (e: React.FormEvent) => {
+  const handleConfirm = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!can("maintenance:write")) return;
     setError(null);
@@ -119,14 +121,14 @@ export function AssignJobView({ jobId }: { jobId: string }) {
       return;
     }
 
-    assignJob(job.id, {
+    await assignJob(job.id, {
       assignee: selectedAssignee,
       estimatedCost: parsedCost,
       assignmentNotes: notes,
     });
 
     toast.success(
-      `${job.ticketId} assigned to ${getAssigneeDisplayName(selectedAssignee)} (Mock preview)`
+      `${job.ticketId} assigned to ${getAssigneeDisplayName(selectedAssignee)}`
     );
     router.push(`/maintenance/${job.id}`);
   };

@@ -1,6 +1,7 @@
 import { DocumentCategory, DocumentOwnerType } from "@prisma/client";
 import type { AuthContext } from "@/server/auth/session";
 import { ForbiddenError } from "@/server/http/errors";
+import { abilityAllows } from "@/server/authorization/abilities";
 
 export const CONFIDENTIAL_DOCUMENT_CATEGORIES = new Set<DocumentCategory>([
   DocumentCategory.TENANT_ID,
@@ -16,16 +17,18 @@ export const FINANCIAL_DOCUMENT_CATEGORIES = new Set<DocumentCategory>([
   DocumentCategory.BANK_DETAILS,
 ]);
 
-export function assertPermission(ctx: AuthContext, permission: string): void {
-  if (ctx.role === "director") return;
-  if (!ctx.permissions.has(permission)) {
+export function requirePermission(ctx: AuthContext, permission: string): void {
+  if (!abilityAllows(ctx, permission)) {
     throw new ForbiddenError(`Missing required permission: ${permission}`);
   }
 }
 
+export function assertPermission(ctx: AuthContext, permission: string): void {
+  requirePermission(ctx, permission);
+}
+
 export function assertAnyPermission(ctx: AuthContext, permissions: string[]): void {
-  if (ctx.role === "director") return;
-  if (!permissions.some((p) => ctx.permissions.has(p))) {
+  if (!permissions.some((permission) => abilityAllows(ctx, permission))) {
     throw new ForbiddenError(
       `Missing one of required permissions: ${permissions.join(", ")}`
     );

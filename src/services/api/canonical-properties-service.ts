@@ -1,4 +1,15 @@
 import { API_BASE_URL, apiRequest, IS_MOCK_MODE } from "@/lib/api-client";
+import { filesService, propertiesService } from "@/services/api";
+import { mapApiDocumentToCanonical } from "@/features/documents/lib/map-api-document";
+import {
+  attachBuildingGroupIds,
+  deriveBuildingGroupsFromProperties,
+  isUuid,
+  mapApiOccupancyToBackend,
+  mapApiPropertyToRentable,
+  mapCategoryToApiType,
+} from "@/features/properties/lib/map-api-property";
+import type { Property } from "@/types/entities";
 import {
   CANONICAL_PORTFOLIO_STORE,
   deriveBuildingMetrics,
@@ -68,6 +79,43 @@ import type {
  */
 
 const delay = (ms = 80) => new Promise((resolve) => setTimeout(resolve, ms));
+
+let liveProperties: RentableProperty[] = [];
+let liveBuildingGroups: BuildingGroup[] = [];
+let liveDocuments: CanonicalDocumentRecord[] = [];
+
+function applyLiveStoreOverlay(): void {
+  sessionStore = {
+    ...sessionStore,
+    properties: liveProperties,
+    buildingGroups: liveBuildingGroups,
+    documents: liveDocuments,
+    tenants: [],
+    leases: [],
+    payments: [],
+    maintenanceJobs: [],
+    inspections: [],
+    keys: [],
+    complianceItems: [],
+    expenses: [],
+  };
+}
+
+async function refreshLiveProperties(branchId?: string): Promise<RentableProperty[]> {
+  const [rows, docs] = await Promise.all([
+    propertiesService.list(branchId),
+    filesService.list(branchId).catch(() => []),
+  ]);
+  const mapped = rows.map(mapApiPropertyToRentable);
+  liveBuildingGroups = deriveBuildingGroupsFromProperties(mapped);
+  liveProperties = attachBuildingGroupIds(mapped, liveBuildingGroups);
+  liveDocuments = docs
+    .filter((doc) => Boolean(doc.propertyId))
+    .map(mapApiDocumentToCanonical);
+  applyLiveStoreOverlay();
+  notifySubscribers();
+  return liveProperties;
+}
 
 const SUPPORTED_OCCUPANCY_STATUSES = new Set<RentableOccupancyStatus>([
   "Occupied",
@@ -447,7 +495,7 @@ export const canonicalPropertiesService = {
 
   async listProperties(branchId?: string): Promise<RentableProperty[]> {
     if (!IS_MOCK_MODE) {
-      return apiRequest<RentableProperty[]>("/properties", { params: { branchId } });
+      return refreshLiveProperties(branchId);
     }
     await delay();
     return filterByBranch(sessionStore.properties, branchId);
@@ -455,7 +503,40 @@ export const canonicalPropertiesService = {
 
   async getPropertyById(propertyId: string): Promise<RentableProperty | null> {
     if (!IS_MOCK_MODE) {
-      return apiRequest<RentableProperty>(`/properties/${propertyId}`);
+      const cached = liveProperties.find((p) => p.id === propertyId);
+      if (cached) {
+        if (liveDocuments.length === 0) {
+          const docs = await filesService.list().catch(() => []);
+          liveDocuments = docs
+            .filter((doc) => Boolean(doc.propertyId))
+            .map(mapApiDocumentToCanonical);
+        }
+        applyLiveStoreOverlay();
+        notifySubscribers();
+        return cached;
+      }
+      try {
+        const row = await propertiesService.getById(propertyId);
+        if (!row) return null;
+        const mappedList = attachBuildingGroupIds(
+          [mapApiPropertyToRentable(row)],
+          deriveBuildingGroupsFromProperties([mapApiPropertyToRentable(row)])
+        );
+        const mapped = mappedList[0];
+        liveProperties = [mapped, ...liveProperties.filter((p) => p.id !== mapped.id)];
+        liveBuildingGroups = deriveBuildingGroupsFromProperties(liveProperties);
+        liveProperties = attachBuildingGroupIds(liveProperties, liveBuildingGroups);
+        const docs = await filesService.list(undefined, propertyId).catch(() => []);
+        liveDocuments = [
+          ...docs.filter((doc) => Boolean(doc.propertyId)).map(mapApiDocumentToCanonical),
+          ...liveDocuments.filter((doc) => doc.propertyId !== propertyId),
+        ];
+        applyLiveStoreOverlay();
+        notifySubscribers();
+        return liveProperties.find((p) => p.id === mapped.id) ?? mapped;
+      } catch {
+        return null;
+      }
     }
     await delay(40);
     return sessionStore.properties.find((p) => p.id === propertyId) ?? null;
@@ -463,7 +544,12 @@ export const canonicalPropertiesService = {
 
   async listBuildingGroups(branchId?: string): Promise<BuildingGroup[]> {
     if (!IS_MOCK_MODE) {
-      return apiRequest<BuildingGroup[]>("/building-groups", { params: { branchId } });
+      if (liveBuildingGroups.length === 0) {
+        await refreshLiveProperties(branchId);
+      }
+      return branchId && branchId !== "all"
+        ? liveBuildingGroups.filter((g) => g.branchId === branchId)
+        : liveBuildingGroups;
     }
     await delay();
     return filterByBranch(sessionStore.buildingGroups, branchId);
@@ -471,7 +557,14 @@ export const canonicalPropertiesService = {
 
   async getBuildingGroupById(buildingGroupId: string): Promise<BuildingGroup | null> {
     if (!IS_MOCK_MODE) {
-      return apiRequest<BuildingGroup>(`/building-groups/${buildingGroupId}`);
+      if (liveBuildingGroups.length === 0) {
+        await refreshLiveProperties();
+      }
+      return (
+        liveBuildingGroups.find(
+          (g) => g.id === buildingGroupId || g.id === `bg-${buildingGroupId}`
+        ) ?? null
+      );
     }
     await delay(40);
     return getBuildingGroupById(sessionStore, buildingGroupId);
@@ -493,6 +586,98 @@ export const canonicalPropertiesService = {
     createdKey: CanonicalKeyRecord;
     createdDocuments: CanonicalDocumentRecord[];
   }> {
+    if (!IS_MOCK_MODE) {
+      const type = mapCategoryToApiType(input.propertyCategory);
+      const created = await apiRequest<Property>("/properties", {
+        method: "POST",
+        body: {
+          title: input.unitLabel
+            ? `${input.unitLabel}, ${input.addressLine1}`
+            : input.addressLine1,
+          addressLine1: input.addressLine1,
+          city: input.city,
+          postcode: input.postcode,
+          uprn: input.uprn ?? "",
+          type,
+          bedrooms: input.bedrooms ?? 1,
+          bathrooms: input.bathrooms ?? 1,
+          branchId: input.branchId,
+          area: input.area ?? "",
+          note: input.note ?? "",
+          portfolioStatus: input.portfolioStatus ?? "Active",
+          occupancyStatus: mapApiOccupancyToBackend(input.occupancyStatus),
+          landlordId: input.landlordId ?? null,
+          monthlyRentTarget: input.targetRent ?? 0,
+        },
+      });
+      const createdMapped = mapApiPropertyToRentable(created);
+      liveBuildingGroups = deriveBuildingGroupsFromProperties([
+        createdMapped,
+        ...liveProperties.filter((p) => p.id !== createdMapped.id),
+      ]);
+      liveProperties = attachBuildingGroupIds(
+        [createdMapped, ...liveProperties.filter((p) => p.id !== createdMapped.id)],
+        liveBuildingGroups
+      );
+      const property = liveProperties.find((p) => p.id === createdMapped.id) ?? createdMapped;
+      const createdDocuments: CanonicalDocumentRecord[] = [];
+      for (const doc of input.initialDocuments ?? []) {
+        if (!doc.file) continue;
+        const uploaded = await uploadToBackendFilesApi(doc.file, {
+          name: doc.name,
+          category: doc.category,
+          propertyId: property.id,
+          branchId: property.branchId,
+          entityReference: `${property.code} — ${property.title}`,
+        });
+        if (uploaded?.id) {
+          createdDocuments.push(
+            mapApiDocumentToCanonical({
+              id: uploaded.id,
+              name: doc.name,
+              category: doc.category,
+              entityType: "Property",
+              entityReference: `${property.code} — ${property.title}`,
+              propertyId: property.id,
+              branchId: property.branchId,
+              uploadedBy: "Current User",
+              uploadedAt: new Date().toISOString().slice(0, 10),
+              fileSize: doc.fileSize,
+              fileType: doc.fileType,
+              webViewUrl: uploaded.webViewUrl ?? `/api/v1/files/${uploaded.id}/download`,
+            })
+          );
+        }
+      }
+      liveDocuments = [...createdDocuments, ...liveDocuments];
+      applyLiveStoreOverlay();
+      notifySubscribers();
+      return {
+        property,
+        createdKey: {
+          id: `key-${property.id}`,
+          keyTag: property.code,
+          branchId: property.branchId,
+          branchName: property.branchName,
+          keyType: "Front Door",
+          holderName: null,
+          holderRole: null,
+          signedOutAt: null,
+          dueBackAt: null,
+          status: "In Office",
+          scope: "property",
+          scopeConfirmationStatus: "confirmed",
+          propertyId: property.id,
+          buildingGroupId: null,
+          provenance: "api_record",
+          sourceDataset: "CANONICAL_DERIVED",
+          originalRecordId: property.id,
+          unresolvedIssues: [],
+          manifestId: property.id,
+        },
+        createdDocuments,
+      };
+    }
     await delay(120);
     const today = new Date().toISOString().slice(0, 10);
     const { code, linkedKeyTag } = generateNextPropertyCode(
@@ -654,6 +839,35 @@ export const canonicalPropertiesService = {
     propertyId: string,
     patch: UpdateCanonicalPropertyPatch
   ): Promise<RentableProperty> {
+    if (!IS_MOCK_MODE) {
+      const updated = await propertiesService.update(propertyId, {
+        addressLine1: patch.addressLine1,
+        city: patch.city,
+        postcode: patch.postcode,
+        uprn: patch.uprn ?? undefined,
+        bedrooms: patch.bedrooms ?? undefined,
+        bathrooms: patch.bathrooms ?? undefined,
+        area: patch.area ?? undefined,
+        note: patch.note ?? undefined,
+        monthlyRentTarget: patch.targetRent ?? undefined,
+        portfolioStatus: patch.portfolioStatus,
+        occupancyStatus: patch.occupancyStatus
+          ? mapApiOccupancyToBackend(patch.occupancyStatus)
+          : undefined,
+      });
+      const mapped = mapApiPropertyToRentable(updated);
+      liveBuildingGroups = deriveBuildingGroupsFromProperties(
+        liveProperties.map((p) => (p.id === mapped.id ? mapped : p))
+      );
+      liveProperties = attachBuildingGroupIds(
+        liveProperties.map((p) => (p.id === mapped.id ? mapped : p)),
+        liveBuildingGroups
+      );
+      const property = liveProperties.find((p) => p.id === mapped.id) ?? mapped;
+      applyLiveStoreOverlay();
+      notifySubscribers();
+      return property;
+    }
     await delay(100);
     const today = new Date().toISOString().slice(0, 10);
     let updated: RentableProperty | null = null;
@@ -744,8 +958,8 @@ export const canonicalPropertiesService = {
       scopeConfirmationStatus: "confirmed",
       propertyId: prop.id,
       buildingGroupId: prop.buildingGroupId ?? null,
-      provenance: "session_preview",
-      sourceDataset: "FRONTEND_SESSION",
+      provenance: IS_MOCK_MODE ? "session_preview" : "api_record",
+      sourceDataset: IS_MOCK_MODE ? "FRONTEND_SESSION" : "CANONICAL_DERIVED",
       originalRecordId: id,
       legacyPropertyId: prop.legacyRefs.legacyPropertyId ?? null,
       legacyUnitId: prop.legacyRefs.legacyUnitId ?? null,
@@ -756,10 +970,15 @@ export const canonicalPropertiesService = {
       unresolvedIssues: [],
       manifestId: `session-${id}`,
     };
-    sessionStore = {
-      ...sessionStore,
-      documents: [created, ...sessionStore.documents],
-    };
+    if (!IS_MOCK_MODE) {
+      liveDocuments = [created, ...liveDocuments.filter((d) => d.id !== created.id)];
+      applyLiveStoreOverlay();
+    } else {
+      sessionStore = {
+        ...sessionStore,
+        documents: [created, ...sessionStore.documents],
+      };
+    }
     notifySubscribers();
     return created;
   },
@@ -789,10 +1008,15 @@ export const canonicalPropertiesService = {
           await deleteFromBackendFilesApi(oldDoc.id).catch(() => {});
         }
       }
-      sessionStore = {
-        ...sessionStore,
-        documents: sessionStore.documents.filter((d) => !existingIds.has(d.id)),
-      };
+      if (!IS_MOCK_MODE) {
+        liveDocuments = liveDocuments.filter((d) => !existingIds.has(d.id));
+        applyLiveStoreOverlay();
+      } else {
+        sessionStore = {
+          ...sessionStore,
+          documents: sessionStore.documents.filter((d) => !existingIds.has(d.id)),
+        };
+      }
       notifySubscribers();
     }
 
@@ -808,12 +1032,14 @@ export const canonicalPropertiesService = {
 
     if (!IS_MOCK_MODE) {
       await deleteFromBackendFilesApi(documentId);
+      liveDocuments = liveDocuments.filter((d) => d.id !== documentId);
+      applyLiveStoreOverlay();
+    } else {
+      sessionStore = {
+        ...sessionStore,
+        documents: sessionStore.documents.filter((d) => d.id !== documentId),
+      };
     }
-
-    sessionStore = {
-      ...sessionStore,
-      documents: sessionStore.documents.filter((d) => d.id !== documentId),
-    };
     notifySubscribers();
     return true;
   },
@@ -1809,10 +2035,25 @@ export const canonicalPropertiesService = {
   },
 
   resolveRouteTargetSync(idOrSlug: string): LegacyRouteResolution {
+    if (!IS_MOCK_MODE && isUuid(idOrSlug)) {
+      return {
+        kind: "property_details",
+        propertyId: idOrSlug,
+        matchedVia: "canonical_property_id",
+      };
+    }
     return resolveLegacyRouteTarget(sessionStore, idOrSlug);
   },
 
   resolveUnitsRouteTargetSync(requestedId: string): UnitsRouteResolution {
+    if (!IS_MOCK_MODE && isUuid(requestedId)) {
+      return {
+        kind: "property",
+        propertyId: requestedId,
+        requestedId,
+        matchedVia: "canonical_property_id",
+      };
+    }
     return resolveUnitsRouteTarget(sessionStore, requestedId);
   },
 

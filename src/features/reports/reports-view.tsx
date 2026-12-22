@@ -33,6 +33,16 @@ import {
   type ReportFilterState,
   type ReportSlug,
 } from "@/features/reports/data/reports-module-data";
+import { apiRequest, IS_MOCK_MODE } from "@/lib/api-client";
+
+const SLUG_TO_REPORT_TYPE: Record<ReportSlug, string> = {
+  "portfolio-occupancy": "portfolio_occupancy",
+  "rent-collection": "rent_arrears",
+  profitability: "landlord_pnl",
+  "compliance-audit": "compliance_audit",
+  "maintenance-spend": "maintenance_spend",
+  "property-inspection": "inspections",
+};
 
 interface ReportCardConfig {
   slug: ReportSlug;
@@ -70,6 +80,35 @@ export function ReportsView() {
   };
 
   const handleExportCard = (slug: ReportSlug, title: string) => {
+    if (!IS_MOCK_MODE) {
+      void apiRequest<{ jobId: string; status: string }>("/exports", {
+        method: "POST",
+        body: { reportType: SLUG_TO_REPORT_TYPE[slug], format: "CSV" },
+      })
+        .then(async (job) => {
+          toast.success(`Export queued for ${title}`);
+          for (let i = 0; i < 10; i += 1) {
+            await new Promise((resolve) => setTimeout(resolve, 1000));
+            const status = await apiRequest<{
+              status: string;
+              result?: { downloadUrl?: string };
+            }>(`/exports/${job.jobId}`);
+            if (status.status === "COMPLETED" && status.result?.downloadUrl) {
+              window.open(status.result.downloadUrl, "_blank", "noopener,noreferrer");
+              toast.success(`${title} export is ready`);
+              return;
+            }
+            if (status.status === "FAILED") {
+              toast.error(`${title} export failed`);
+              return;
+            }
+          }
+        })
+        .catch((error) => {
+          toast.error(error instanceof Error ? error.message : "Could not queue export");
+        });
+      return;
+    }
     const rowCount = exportReportBySlug(slug, filter);
     if (rowCount === 0) {
       toast.info(`Exported ${title} CSV (0 matching records for active filters)`);

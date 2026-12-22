@@ -43,6 +43,7 @@ export interface TenantPlacement {
   guarantor: "Yes" | "No";
   rightToRent: RightToRentStatus;
   leaseId: string;
+  leaseRecordId?: string;
   agreementDocument: string;
   agreementDocumentUrl?: string | null;
   eSignatureStatus: ESignatureStatus;

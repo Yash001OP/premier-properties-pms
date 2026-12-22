@@ -26,9 +26,6 @@ import { usePermissions } from "@/hooks/use-permissions";
 import { AssigneeProfileCard } from "@/features/maintenance/components/maintenance-badges";
 import { useMaintenanceStore } from "@/features/maintenance/context/maintenance-store-context";
 import {
-  CONTRACTORS_DIRECTORY,
-  INTERNAL_STAFF_DIRECTORY,
-  MAINTENANCE_PROPERTIES,
   type MaintenanceAssignee,
   type MaintenanceAssigneeType,
   type MaintenancePriority,
@@ -74,7 +71,7 @@ const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
 export function CreateJobView() {
   const router = useRouter();
   const { can } = usePermissions();
-  const { createJob } = useMaintenanceStore();
+  const { createJob, properties, contractors, staff } = useMaintenanceStore();
   const [stagedFiles, setStagedFiles] = useState<StagedBeforeFile[]>([]);
   const [uploadError, setUploadError] = useState<string | null>(null);
   const fileCounterRef = useRef(0);
@@ -111,16 +108,16 @@ export function CreateJobView() {
   const invoiceRequired = useWatch({ control, name: "invoiceRequired" }) ?? true;
 
   const selectedProperty = useMemo(
-    () => MAINTENANCE_PROPERTIES.find((p) => p.propertyId === selectedPropertyId) ?? null,
-    [selectedPropertyId]
+    () => properties.find((p) => p.propertyId === selectedPropertyId) ?? null,
+    [properties, selectedPropertyId]
   );
 
   const assigneeOptions: MaintenanceAssignee[] = useMemo(
     () =>
       selectedAssignType === "Contractor"
-        ? CONTRACTORS_DIRECTORY
-        : INTERNAL_STAFF_DIRECTORY,
-    [selectedAssignType]
+        ? contractors
+        : staff,
+    [contractors, selectedAssignType, staff]
   );
 
   const selectedAssignee = useMemo(
@@ -168,9 +165,9 @@ export function CreateJobView() {
     }
   };
 
-  const onSubmit = (values: CreateJobFormValues) => {
+  const onSubmit = async (values: CreateJobFormValues) => {
     if (!can("maintenance:write")) return;
-    const created = createJob({
+    const created = await createJob({
       propertyId: values.propertyId,
       issueTitle: values.issueTitle,
       issueDescription: values.issueDescription,
@@ -183,7 +180,7 @@ export function CreateJobView() {
       beforePhotos: stagedFiles.map((f) => ({ name: f.name, url: f.url })),
     });
 
-    toast.success(`Maintenance job ${created.ticketId} created (Mock preview)`);
+    toast.success(`Maintenance job ${created.ticketId} created`);
     router.push(`/maintenance/${created.id}`);
   };
 
@@ -241,7 +238,7 @@ export function CreateJobView() {
                   className={inputClass}
                 >
                   <option value="">Select Property</option>
-                  {MAINTENANCE_PROPERTIES.map((prop) => (
+                  {properties.map((prop) => (
                     <option key={prop.propertyId} value={prop.propertyId}>
                       {prop.propertyName}, {prop.postcode} ({prop.branch})
                     </option>

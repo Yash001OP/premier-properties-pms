@@ -51,7 +51,7 @@ export const createEmployeeSchema = z.object({
   branchId: z.string().uuid(),
   additionalBranchIds: z.array(z.string().uuid()).optional(),
   startDate: z.string().optional(),
-  status: z.enum(["Active", "On Leave", "Inactive"]).default("Active"),
+  status: z.enum(["Active", "On Leave", "Inactive", "Invited", "Suspended"]).default("Active"),
   password: z.string().min(8).optional(),
 });
 
@@ -63,7 +63,7 @@ export const updateEmployeeSchema = z.object({
   jobTitle: z.string().trim().optional(),
   branchId: z.string().uuid().optional(),
   branchIds: z.array(z.string().uuid()).optional(),
-  status: z.enum(["Active", "On Leave", "Inactive", "Suspended"]).optional(),
+  status: z.enum(["Active", "On Leave", "Inactive", "Invited", "Suspended"]).optional(),
 });
 
 export const updateRolePermissionsSchema = z.object({
@@ -122,13 +122,16 @@ function mapBranch(
 
 function mapUserStatusToEmployee(status: UserStatus): Employee["status"] {
   if (status === UserStatus.ON_LEAVE) return "On Leave";
-  if (status === UserStatus.ACTIVE || status === UserStatus.INVITED) return "Active";
+  if (status === UserStatus.INVITED) return "Invited";
+  if (status === UserStatus.SUSPENDED) return "Suspended";
+  if (status === UserStatus.ACTIVE) return "Active";
   return "Inactive";
 }
 
 function mapEmployeeStatusToUser(status: string): UserStatus {
   if (status === "On Leave") return UserStatus.ON_LEAVE;
   if (status === "Suspended") return UserStatus.SUSPENDED;
+  if (status === "Invited") return UserStatus.INVITED;
   if (status === "Inactive") return UserStatus.INACTIVE;
   return UserStatus.ACTIVE;
 }
@@ -231,6 +234,66 @@ export async function createBranch(
   return mapBranch(created);
 }
 
+export async function updateBranch(
+  ctx: AuthContext,
+  branchId: string,
+  input: z.infer<typeof updateBranchSchema>,
+  requestId: string
+): Promise<Branch> {
+  assertPermission(ctx, "branches:write");
+  const existing = await prisma.branch.findFirst({
+    where: { id: branchId, companyId: ctx.companyId, deletedAt: null },
+  });
+  if (!existing) throw new NotFoundError("Branch");
+  assertBranchAccess(ctx, existing.id);
+
+  const updated = await withTransaction(async (tx) => {
+    const branch = await tx.branch.update({
+      where: { id: branchId },
+      data: {
+        ...(input.code ? { code: input.code } : {}),
+        ...(input.name ? { name: input.name } : {}),
+        ...(input.area ? { area: input.area } : {}),
+        ...(input.address ? { address: input.address } : {}),
+        ...(input.postcode ? { postcode: input.postcode.toUpperCase() } : {}),
+        ...(input.phone !== undefined ? { phone: input.phone } : {}),
+        ...(input.email ? { email: input.email.toLowerCase() } : {}),
+        ...(input.managerName ? { managerName: input.managerName } : {}),
+        ...(input.managerUserId !== undefined ? { managerUserId: input.managerUserId } : {}),
+        ...(input.status
+          ? { status: input.status === "Active" ? RecordStatus.ACTIVE : RecordStatus.INACTIVE }
+          : {}),
+      },
+      include: {
+        _count: { select: { properties: true, units: true, userBranches: true } },
+      },
+    });
+    await recordAuditLog(
+      {
+        companyId: ctx.companyId,
+        branchId,
+        actorUserId: ctx.userId,
+        action: "branch.update",
+        entityType: "Branch",
+        entityId: branchId,
+        beforeJson: {
+          name: existing.name,
+          status: existing.status,
+          managerName: existing.managerName,
+        },
+        afterJson: input,
+        ip: ctx.ip,
+        userAgent: ctx.userAgent,
+        requestId,
+      },
+      tx
+    );
+    return branch;
+  });
+
+  return mapBranch(updated);
+}
+
 export async function archiveBranch(
   ctx: AuthContext,
   branchId: string,
@@ -311,17 +374,24 @@ export async function listEmployees(
     const primaryRole = u.userRoles[0];
     const primaryBranch =
       u.userBranches.find((ub) => ub.isPrimary) ?? u.userBranches[0];
+    const roleCode = (primaryRole?.role.code ?? "property_officer") as UserRole;
     return {
       id: u.id,
       employeeCode: u.employeeCode,
       name: u.fullName,
+      firstName: u.firstName,
+      lastName: u.lastName,
       email: u.email,
       phone: u.phone,
-      role: (primaryRole?.role.code ?? "property_officer") as UserRole,
+      role: roleCode,
       roleLabel: primaryRole?.role.name ?? "Property Officer",
       department: u.department,
-      branchId: primaryBranch?.branchId ?? "all",
-      branchName: primaryBranch?.branch.name ?? "All Branches",
+      jobTitle: u.jobTitle,
+      branchId: roleCode === "director" ? "all" : (primaryBranch?.branchId ?? "all"),
+      branchName: roleCode === "director" ? "All Branches" : (primaryBranch?.branch.name ?? "All Branches"),
+      branchIds: u.userBranches.map((ub) => ub.branchId),
+      allBranches: roleCode === "director",
+      lastLoginAt: u.lastLoginAt ? u.lastLoginAt.toISOString() : null,
       startDate: formatDateOnly(u.startDate),
       status: mapUserStatusToEmployee(u.status),
     };
@@ -353,8 +423,15 @@ export async function createEmployee(
   const parts = input.name.trim().split(/\s+/);
   const firstName = parts[0] || input.name;
   const lastName = parts.slice(1).join(" ") || "-";
-  const count = await prisma.user.count({ where: { companyId: ctx.companyId } });
-  const employeeCode = `EMP-${101 + count}`;
+  const existingCodes = await prisma.user.findMany({
+    where: { companyId: ctx.companyId },
+    select: { employeeCode: true },
+  });
+  const maxSeq = existingCodes.reduce((max, row) => {
+    const match = /^EMP-(\d+)$/.exec(row.employeeCode);
+    return Math.max(max, match ? Number(match[1]) : 0);
+  }, 100);
+  const employeeCode = `EMP-${maxSeq + 1}`;
 
   const rawPassword = input.password ?? "WelcomePP2026!";
   const passwordHash = hashPassword(rawPassword);
@@ -475,7 +552,7 @@ export async function updateEmployee(
 
     if (input.role) {
       assertPermission(ctx, "roles:write");
-      const role = await prisma.role.findUnique({ where: { code: input.role } });
+      const role = await tx.role.findUnique({ where: { code: input.role } });
       if (!role) throw new NotFoundError("Role");
       await tx.userRole.deleteMany({ where: { userId, companyId: ctx.companyId } });
       await tx.userRole.create({
@@ -485,6 +562,30 @@ export async function updateEmployee(
           companyId: ctx.companyId,
           branchId: input.role === "director" ? null : (input.branchId ?? existing.userBranches[0]?.branchId ?? null),
         },
+      });
+      if (existing.userRoles[0]?.role.code !== input.role) {
+        await recordAuditLog(
+          {
+            companyId: ctx.companyId,
+            actorUserId: ctx.userId,
+            action: "employee.role_change",
+            entityType: "User",
+            entityId: userId,
+            beforeJson: { role: existing.userRoles[0]?.role.code ?? null },
+            afterJson: { role: input.role },
+            ip: ctx.ip,
+            userAgent: ctx.userAgent,
+            requestId,
+          },
+          tx
+        );
+      }
+    }
+
+    if (input.status && mapEmployeeStatusToUser(input.status) !== UserStatus.ACTIVE) {
+      await tx.session.updateMany({
+        where: { userId, revokedAt: null },
+        data: { revokedAt: new Date() },
       });
     }
 

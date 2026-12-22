@@ -710,15 +710,19 @@ export function EmployeesView({ initialTab = "employees" }: { initialTab?: Emplo
           employee={editingEmployee}
           branches={branches}
           existingEmails={employees.map((e) => e.email)}
-          onSubmit={(input) => {
+          onSubmit={async (input) => {
             if (editingEmployee) {
               updateEmployee(editingEmployee.id, input);
               toast.success(`Updated ${input.firstName} ${input.lastName}.`);
             } else {
-              const created = addEmployee(input);
-              toast.success(
-                `${getEmployeeFullName(created)} added to Employee Directory (${created.status}).`
-              );
+              try {
+                const created = await addEmployee(input);
+                toast.success(
+                  `${getEmployeeFullName(created)} added to Employee Directory (${created.status}).`
+                );
+              } catch (error) {
+                toast.error(error instanceof Error ? error.message : "Unable to create employee.");
+              }
             }
           }}
         />

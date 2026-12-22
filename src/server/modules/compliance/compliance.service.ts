@@ -18,6 +18,7 @@ import {
   buildBranchWhereFilter,
 } from "@/server/authorization/policy";
 import { recordAuditLog } from "@/server/audit/audit.service";
+import { enqueueEmailNotification } from "@/server/jobs/send-email";
 import { BusinessRuleError, NotFoundError } from "@/server/http/errors";
 import { formatDateOnly, formatNullableDateOnly } from "@/server/modules/common/mappers";
 import type {
@@ -588,6 +589,22 @@ export async function runComplianceReminderSweep(
       });
       createdReminders += 1;
       if (isOverdueEscalation) escalations += 1;
+      await enqueueEmailNotification({
+        companyId: rec.companyId,
+        branchId: rec.branchId,
+        templateCode: "COMPLIANCE_REMINDER",
+        title: isOverdueEscalation
+          ? `${rec.certificateType} OVERDUE — escalate to manager`
+          : `${rec.certificateType} expiring in ${daysRemaining} days`,
+        message: isOverdueEscalation
+          ? `${rec.property.title} (${rec.certificateNumber}) expired on ${formatDateOnly(rec.expiresAt)}.`
+          : `${rec.property.title} (${rec.certificateNumber}) expires on ${formatDateOnly(rec.expiresAt)}.`,
+        category: "COMPLIANCE",
+        severity: isOverdueEscalation ? "CRITICAL" : "WARNING",
+        href: "/compliance",
+        relatedEntityType: "ComplianceRecord",
+        relatedEntityId: rec.id,
+      });
     } catch (err) {
       if (err instanceof Prisma.PrismaClientKnownRequestError && err.code === "P2002") {
         continue;

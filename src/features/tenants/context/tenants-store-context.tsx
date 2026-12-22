@@ -1,14 +1,23 @@
 "use client";
 
-import React, { createContext, useCallback, useContext, useState } from "react";
+import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
 import { API_BASE_URL, IS_MOCK_MODE } from "@/lib/api-client";
-import { eSignService, leasesService } from "@/services/api";
+import { useBranch } from "@/hooks/use-branch";
+import {
+  eSignService,
+  filesService,
+  leasesService,
+  propertiesService,
+  tenantsService,
+} from "@/services/api";
+import { mapApiTenantToRecord } from "@/features/tenants/lib/map-api-tenant";
 import {
   INITIAL_TENANTS_DATA,
   PROPERTY_UNIT_CATALOG,
   findTenancyAgreementDocument,
   formatGbpAmount,
   formatUkDateLabel,
+  type ESignatureStatus,
   type RightToRentStatus,
   type TenantBookingType,
   type TenantDocumentCategory,
@@ -135,12 +144,14 @@ export interface UploadTenantDocumentPayload {
 
 interface TenantsStoreContextValue {
   tenants: TenantRecord[];
+  tenantsReady: boolean;
   getTenantById: (tenantId: string) => TenantRecord | undefined;
-  addTenant: (payload: CreateTenantPayload) => TenantRecord;
-  updateTenantProfile: (tenantId: string, payload: UpdateTenantProfilePayload) => void;
-  sendForESignature: (tenantId: string) => Promise<void>;
-  renewLease: (tenantId: string, payload: RenewLeasePayload) => void;
-  recordNotice: (tenantId: string, payload: RecordNoticePayload) => void;
+  addTenant: (payload: CreateTenantPayload) => Promise<TenantRecord>;
+  updateTenantProfile: (tenantId: string, payload: UpdateTenantProfilePayload) => Promise<void>;
+  sendForESignature: (tenantId: string) => Promise<{ signingUrl?: string | null }>;
+  refreshESignatureStatus: (tenantId: string) => Promise<void>;
+  renewLease: (tenantId: string, payload: RenewLeasePayload) => Promise<void>;
+  recordNotice: (tenantId: string, payload: RecordNoticePayload) => Promise<void>;
   archiveTenant: (tenantId: string) => void;
   uploadTenantDocument: (tenantId: string, payload: UploadTenantDocumentPayload) => void;
   upsertTenancyAgreement: (tenantId: string, payload: TenancyAgreementUploadInput) => void;
@@ -168,8 +179,49 @@ function todayUkLabel(): string {
   return `${String(now.getDate()).padStart(2, "0")} ${months[now.getMonth()]} ${now.getFullYear()}`;
 }
 
+function mapAgreementStatus(status: string): ESignatureStatus {
+  if (status === "SIGNED") return "Signed";
+  if (status === "OUT_FOR_SIGNATURE" || status === "SENT") return "Sent / Pending";
+  return "Not Sent";
+}
+
 export function TenantsStoreProvider({ children }: { children: React.ReactNode }) {
-  const [tenants, setTenants] = useState<TenantRecord[]>(INITIAL_TENANTS_DATA);
+  const { activeBranchId, hasBranchAssignment } = useBranch();
+  const [tenants, setTenants] = useState<TenantRecord[]>(
+    IS_MOCK_MODE ? INITIAL_TENANTS_DATA : []
+  );
+  const [tenantsReady, setTenantsReady] = useState(IS_MOCK_MODE);
+  const tenantsRef = useRef(tenants);
+  tenantsRef.current = tenants;
+
+  useEffect(() => {
+    if (IS_MOCK_MODE || !hasBranchAssignment) {
+      if (IS_MOCK_MODE) setTenantsReady(true);
+      return;
+    }
+    let active = true;
+    setTenantsReady(false);
+    const branchId = activeBranchId === "all" ? undefined : activeBranchId;
+    Promise.all([
+      tenantsService.list(branchId),
+      leasesService.list(branchId),
+      propertiesService.list(branchId),
+      filesService.list(branchId).catch(() => []),
+    ])
+      .then(([rows, leases, properties, documents]) => {
+        if (!active) return;
+        setTenants(rows.map((row) => mapApiTenantToRecord(row, leases, properties, documents)));
+      })
+      .catch(() => {
+        if (active) setTenants([]);
+      })
+      .finally(() => {
+        if (active) setTenantsReady(true);
+      });
+    return () => {
+      active = false;
+    };
+  }, [activeBranchId, hasBranchAssignment]);
 
   const getTenantById = useCallback(
     (tenantId: string) => {
@@ -179,14 +231,84 @@ export function TenantsStoreProvider({ children }: { children: React.ReactNode }
           (t) =>
             t.id.toLowerCase() === normalized ||
             t.tenantCode.toLowerCase() === normalized
-        ) ?? tenants[0]
+        ) ?? (IS_MOCK_MODE ? tenants[0] : undefined)
       );
     },
     [tenants]
   );
 
+  const reloadTenants = useCallback(async () => {
+    if (IS_MOCK_MODE) return;
+    const branchId = activeBranchId === "all" ? undefined : activeBranchId;
+    const [rows, leases, properties, documents] = await Promise.all([
+      tenantsService.list(branchId),
+      leasesService.list(branchId),
+      propertiesService.list(branchId),
+      filesService.list(branchId).catch(() => []),
+    ]);
+    setTenants(rows.map((row) => mapApiTenantToRecord(row, leases, properties, documents)));
+  }, [activeBranchId]);
+
   const addTenant = useCallback(
-    (payload: CreateTenantPayload): TenantRecord => {
+    async (payload: CreateTenantPayload): Promise<TenantRecord> => {
+      if (!IS_MOCK_MODE) {
+        const properties = await propertiesService.list();
+        const property = properties.find((row) => row.id === payload.propertyId);
+        if (!property) {
+          throw new Error("Select a live property before creating the tenant.");
+        }
+        const createdTenant = await tenantsService.create({
+          name: `${payload.firstName.trim()} ${payload.lastName.trim()}`,
+          type: payload.tenantType === "Council" ? "Council / Housing" : "Private",
+          councilName: payload.councilAuthority ?? null,
+          councilPlacementRef: payload.councilCaseRef ?? null,
+          email: payload.email.trim(),
+          phone: payload.phone.trim(),
+          emergencyContactName: payload.emergencyName.trim() || null,
+          emergencyContactPhone: payload.emergencyPhone.trim() || null,
+          propertyId: property.id,
+          unitCode: payload.unitName,
+          branchId: property.branchId,
+          moveInDate: payload.moveInDate,
+          monthlyRent: payload.monthlyRent,
+          rightToRentVerified: payload.rightToRent === "Verified",
+          status: "Active",
+        });
+        await leasesService.create({
+          propertyId: property.id,
+          unitCode: payload.unitName,
+          tenantId: createdTenant.id,
+          tenantName: createdTenant.name,
+          landlordId: property.landlordId || null,
+          branchId: property.branchId,
+          startDate: payload.moveInDate,
+          endDate: payload.leaseEndDate,
+          monthlyRent: payload.monthlyRent,
+          depositAmount: payload.tenantType === "Council" ? 0 : payload.depositAmount,
+          depositScheme: "DPS",
+          tenancyType: payload.tenantType === "Council" ? "COUNCIL_TA" : "PRIVATE_AST",
+          status: "Active",
+        });
+        if (payload.tenancyAgreement?.file) {
+          await uploadTenancyAgreementToBackend(payload.tenancyAgreement.file, {
+            name: payload.tenancyAgreement.name,
+            tenantId: createdTenant.id,
+            propertyId: property.id,
+            entityReference: `${createdTenant.code} — ${createdTenant.name}`,
+          });
+        }
+        await reloadTenants();
+        const mapped = (await tenantsService.list()).find((row) => row.id === createdTenant.id);
+        const leases = await leasesService.list();
+        const documents = await filesService.list().catch(() => []);
+        return mapApiTenantToRecord(
+          mapped ?? createdTenant,
+          leases,
+          properties,
+          documents
+        );
+      }
+
       const today = todayUkLabel();
       const nextNum = 143 + tenants.length;
       const code = `T-${String(nextNum).padStart(6, "0")}`;
@@ -332,11 +454,28 @@ export function TenantsStoreProvider({ children }: { children: React.ReactNode }
       setTenants((prev) => [record, ...prev]);
       return record;
     },
-    [tenants.length]
+    [reloadTenants, tenants.length]
   );
 
   const updateTenantProfile = useCallback(
-    (tenantId: string, payload: UpdateTenantProfilePayload) => {
+    async (tenantId: string, payload: UpdateTenantProfilePayload) => {
+      if (!IS_MOCK_MODE) {
+        await tenantsService.update(tenantId, {
+          name: `${payload.firstName.trim()} ${payload.lastName.trim()}`,
+          email: payload.email.trim(),
+          phone: payload.phone.trim(),
+          emergencyContactName: payload.emergencyName.trim() || null,
+          emergencyContactPhone: payload.emergencyPhone.trim() || null,
+          status:
+            payload.status === "Archived"
+              ? "Former"
+              : payload.status === "Notice"
+              ? "Notice Given"
+              : "Active",
+        });
+        await reloadTenants();
+        return;
+      }
       const today = todayUkLabel();
       setTenants((prev) =>
         prev.map((tenant) => {
@@ -374,66 +513,125 @@ export function TenantsStoreProvider({ children }: { children: React.ReactNode }
         })
       );
     },
+    [reloadTenants]
+  );
+
+  const applyESignatureStatus = useCallback(
+    (
+      tenantId: string,
+      status: ESignatureStatus,
+      options?: { signedOn?: string; recordSend?: boolean }
+    ) => {
+      const today = todayUkLabel();
+      setTenants((prev) =>
+        prev.map((row) => {
+          if (row.id !== tenantId) return row;
+          return {
+            ...row,
+            placement: {
+              ...row.placement,
+              eSignatureStatus: status,
+              signedOn:
+                options?.signedOn ??
+                (status === "Signed" ? today : row.placement.signedOn),
+            },
+            recordHistory: options?.recordSend
+              ? [
+                  ...row.recordHistory.slice(0, -1),
+                  {
+                    id: `${row.id}-ev-esig-${row.recordHistory.length + 1}`,
+                    label: "Lease sent for e-signature",
+                    dateLabel: today,
+                    recorded: true,
+                  },
+                  row.recordHistory[row.recordHistory.length - 1],
+                ]
+              : row.recordHistory,
+          };
+        })
+      );
+    },
     []
   );
 
-  const sendForESignature = useCallback(async (tenantId: string) => {
-    const today = todayUkLabel();
-    const tenant = tenants.find((t) => t.id === tenantId);
-    if (!tenant) return;
-
-    if (!IS_MOCK_MODE) {
-      const leases = await leasesService.list();
-      const matched =
-        leases.find(
-          (lease) =>
-            lease.tenantName.toLowerCase() === tenant.profile.fullName.toLowerCase()
-        ) ?? leases[0];
-      if (!matched) {
-        throw new Error("No lease found to send for e-signature");
+  const sendForESignature = useCallback(
+    async (tenantId: string) => {
+      const tenant = tenants.find((t) => t.id === tenantId);
+      if (!tenant) {
+        throw new Error("Tenant not found");
       }
-      await eSignService.createAgreement({
-        entityType: "LEASE",
-        entityId: matched.id,
-        branchId: matched.branchId,
-        title: `${matched.leaseNumber} — ${tenant.profile.fullName}`,
-        signers: [
-          {
-            email: tenant.profile.email,
-            name: tenant.profile.fullName,
-            role: "SIGNER",
-            order: 1,
-          },
-        ],
-        idempotencyKey: `lease-esign-${matched.id}-${tenant.id}`,
-      });
-    }
 
-    setTenants((prev) =>
-      prev.map((row) => {
-        if (row.id !== tenantId) return row;
-        return {
-          ...row,
-          placement: {
-            ...row.placement,
-            eSignatureStatus: "Sent / Pending",
-          },
-          recordHistory: [
-            ...row.recordHistory.slice(0, -1),
+      if (!IS_MOCK_MODE) {
+        const leases = await leasesService.list();
+        const matched =
+          leases.find((lease) => lease.id === tenant.placement.leaseRecordId) ??
+          leases.find((lease) => lease.tenantId === tenant.id);
+        if (!matched) {
+          throw new Error("No lease found for this tenant");
+        }
+        if (!tenant.profile.email) {
+          throw new Error("Tenant email is required before sending for e-signature");
+        }
+        const agreement = await eSignService.createAgreement({
+          entityType: "LEASE",
+          entityId: matched.id,
+          branchId: matched.branchId,
+          title: `${matched.leaseNumber} — ${tenant.profile.fullName}`,
+          signers: [
             {
-              id: `${row.id}-ev-esig-${row.recordHistory.length + 1}`,
-              label: "Lease sent for e-signature",
-              dateLabel: today,
-              recorded: true,
+              email: tenant.profile.email,
+              name: tenant.profile.fullName,
+              role: "SIGNER",
+              order: 1,
             },
-            row.recordHistory[row.recordHistory.length - 1],
           ],
-        };
-      })
-    );
-  }, [tenants]);
+          idempotencyKey: `lease-esign-live-${matched.id}-${tenant.id}`,
+        });
+        applyESignatureStatus(tenant.id, mapAgreementStatus(agreement.status), {
+          recordSend: true,
+        });
+        return { signingUrl: agreement.signingUrl ?? null };
+      }
 
-  const renewLease = useCallback((tenantId: string, payload: RenewLeasePayload) => {
+      applyESignatureStatus(tenant.id, "Sent / Pending", { recordSend: true });
+      return { signingUrl: null };
+    },
+    [applyESignatureStatus, tenants]
+  );
+
+  const refreshESignatureStatus = useCallback(
+    async (tenantId: string) => {
+      if (IS_MOCK_MODE) return;
+      const tenant = tenantsRef.current.find((t) => t.id === tenantId);
+      if (!tenant?.placement.leaseRecordId) return;
+      const agreement = await eSignService.getLatestForEntity(
+        "LEASE",
+        tenant.placement.leaseRecordId
+      );
+      if (!agreement) {
+        applyESignatureStatus(tenant.id, "Not Sent");
+        return;
+      }
+      applyESignatureStatus(tenant.id, mapAgreementStatus(agreement.status), {
+        signedOn: agreement.signedAt ? todayUkLabel() : undefined,
+      });
+    },
+    [applyESignatureStatus]
+  );
+
+  const renewLease = useCallback(async (tenantId: string, payload: RenewLeasePayload) => {
+    if (!IS_MOCK_MODE) {
+      const tenant = tenantsRef.current.find((row) => row.id === tenantId);
+      const leaseId = tenant?.placement.leaseRecordId;
+      if (!leaseId) throw new Error("No live lease is linked to this tenant.");
+      await leasesService.renew(leaseId, {
+        startDate: payload.newMoveInDate,
+        endDate: payload.newLeaseEndDate,
+        monthlyRent: payload.newMonthlyRent,
+      });
+      await reloadTenants();
+      return;
+    }
     const today = todayUkLabel();
     const startLabel = formatUkDateLabel(payload.newMoveInDate);
     const endLabel = formatUkDateLabel(payload.newLeaseEndDate);
@@ -483,9 +681,14 @@ export function TenantsStoreProvider({ children }: { children: React.ReactNode }
         };
       })
     );
-  }, []);
+  }, [reloadTenants]);
 
-  const recordNotice = useCallback((tenantId: string, payload: RecordNoticePayload) => {
+  const recordNotice = useCallback(async (tenantId: string, payload: RecordNoticePayload) => {
+    if (!IS_MOCK_MODE) {
+      await tenantsService.recordNotice(tenantId, payload);
+      await reloadTenants();
+      return;
+    }
     const noticeLabel = formatUkDateLabel(payload.noticeDate);
     const moveOutLabel = formatUkDateLabel(payload.moveOutDate);
 
@@ -514,7 +717,7 @@ export function TenantsStoreProvider({ children }: { children: React.ReactNode }
         };
       })
     );
-  }, []);
+  }, [reloadTenants]);
 
   const archiveTenant = useCallback((tenantId: string) => {
     const today = todayUkLabel();
@@ -637,10 +840,12 @@ export function TenantsStoreProvider({ children }: { children: React.ReactNode }
     <TenantsStoreContext.Provider
       value={{
         tenants,
+        tenantsReady,
         getTenantById,
         addTenant,
         updateTenantProfile,
         sendForESignature,
+        refreshESignatureStatus,
         renewLease,
         recordNotice,
         archiveTenant,

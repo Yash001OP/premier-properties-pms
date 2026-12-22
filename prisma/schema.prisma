@@ -323,6 +323,12 @@ enum QuoteStatus {
   REJECTED
 }
 
+enum WorkbookImportStatus {
+  STAGED
+  PROMOTED
+  FAILED
+}
+
 enum InspectionType {
   CHECK_IN
   PERIODIC
@@ -505,6 +511,7 @@ model Company {
   externalAgreements    ExternalAgreement[]
   backgroundJobs        BackgroundJob[]
   notifications         Notification[]
+  workbookImportRuns    WorkbookImportRun[]
 
   @@map("companies")
 }
@@ -759,6 +766,7 @@ model Landlord {
   paidDuringVoids       Boolean              @default(false) @map("paid_during_voids")
   bankDetailsEnc        String?              @map("bank_details_enc")
   status                LandlordStatus       @default(ACTIVE)
+  driveFolderId         String?              @map("drive_folder_id")
   createdAt             DateTime             @default(now()) @map("created_at") @db.Timestamptz(6)
   updatedAt             DateTime             @updatedAt @map("updated_at") @db.Timestamptz(6)
   deletedAt             DateTime?            @map("deleted_at") @db.Timestamptz(6)
@@ -782,7 +790,7 @@ model Property {
   companyId               String                  @map("company_id") @db.Uuid
   branchId                String                  @map("branch_id") @db.Uuid
   landlordId              String?                 @map("landlord_id") @db.Uuid
-  code                    String
+  code                    String                  @map("property_code")
   propertyIdNumber        String                  @map("property_id_number")
   title                   String
   addressLine1            String                  @map("address_line_1")
@@ -825,6 +833,7 @@ model Property {
   hasComplaint            Boolean                 @default(false) @map("has_complaint")
   heroImage               String                  @default("") @map("hero_image")
   createdByUserId         String?                 @map("created_by_user_id") @db.Uuid
+  driveFolderId           String?                 @map("drive_folder_id")
   createdAt               DateTime                @default(now()) @map("created_at") @db.Timestamptz(6)
   updatedAt               DateTime                @updatedAt @map("updated_at") @db.Timestamptz(6)
   deletedAt               DateTime?               @map("deleted_at") @db.Timestamptz(6)
@@ -853,6 +862,8 @@ model Property {
   @@unique([companyId, propertyIdNumber])
   @@index([branchId, portfolioStatus, occupancyStatus])
   @@index([postcode])
+  @@index([portfolioStatus])
+  @@index([landlordId])
   @@index([classification])
   @@map("properties")
 }
@@ -911,7 +922,7 @@ model Unit {
   propertyId    String       @map("property_id") @db.Uuid
   branchId      String       @map("branch_id") @db.Uuid
   code          String
-  unitNumber    String       @map("unit_number")
+  unitNumber    String       @map("unit_ref")
   floor         String       @default("Ground")
   type          UnitRoomType @default(ONE_BED_FLAT)
   bedrooms      Int          @default(1)
@@ -937,6 +948,7 @@ model Unit {
   inspections       Inspection[]
 
   @@unique([propertyId, unitNumber])
+  @@index([propertyId])
   @@index([branchId, status])
   @@map("units")
 }
@@ -968,6 +980,7 @@ model Tenant {
   monthlyRent           Decimal      @default(0.00) @map("monthly_rent") @db.Decimal(12, 2)
   balance               Decimal      @default(0.00) @db.Decimal(12, 2)
   status                TenantStatus @default(ACTIVE)
+  driveFolderId         String?      @map("drive_folder_id")
   createdAt             DateTime     @default(now()) @map("created_at") @db.Timestamptz(6)
   updatedAt             DateTime     @updatedAt @map("updated_at") @db.Timestamptz(6)
   deletedAt             DateTime?    @map("deleted_at") @db.Timestamptz(6)
@@ -1350,7 +1363,7 @@ model MaintenanceJob {
   assignedUserId           String?               @map("assigned_user_id") @db.Uuid
   jobNumber                String                @map("job_number")
   externalSource           String?               @map("external_source")
-  externalItemId           String?               @unique @map("external_item_id")
+  externalItemId           String?               @map("external_item_id")
   title                    String
   description              String                @default("")
   reportedBy               String                @default("Staff") @map("reported_by")
@@ -1393,6 +1406,7 @@ model MaintenanceJob {
   keyRecords  KeyRecord[]
 
   @@unique([companyId, jobNumber])
+  @@unique([externalSource, externalItemId])
   @@index([branchId, status, priority])
   @@index([propertyId])
   @@index([contractorId])
@@ -1768,4 +1782,80 @@ model IntegrationSyncLog {
 
   @@index([provider, startedAt(sort: Desc)])
   @@map("integration_sync_logs")
+}
+
+model WorkbookImportRun {
+  id              String               @id @default(uuid()) @db.Uuid
+  companyId       String?              @map("company_id") @db.Uuid
+  sourceFilename  String               @map("source_filename")
+  fileHash        String               @unique @map("file_hash")
+  fileSizeBytes   Int                  @map("file_size_bytes")
+  importedAt      DateTime             @default(now()) @map("imported_at") @db.Timestamptz(6)
+  boardRowCount   Int                  @default(0) @map("board_row_count")
+  updateRowCount  Int                  @default(0) @map("update_row_count")
+  status          WorkbookImportStatus @default(STAGED)
+  notes           String?
+
+  company     Company?                       @relation(fields: [companyId], references: [id], onDelete: SetNull)
+  boardRows   StagingMaintenanceBoardRow[]
+  updateRows  StagingMaintenanceUpdateRow[]
+
+  @@index([importedAt(sort: Desc)])
+  @@map("workbook_import_runs")
+}
+
+model StagingMaintenanceBoardRow {
+  id                   String   @id @default(uuid()) @db.Uuid
+  importRunId          String   @map("import_run_id") @db.Uuid
+  rowNumber            Int      @map("row_number")
+  isHeader             Boolean  @default(false) @map("is_header")
+  itemId               String   @default("") @map("item_id")
+  name                 String   @default("")
+  reportedRaw          String   @default("") @map("reported_raw")
+  propertyAddr         String   @default("") @map("property_addr")
+  landlordName         String   @default("") @map("landlord_name")
+  contactEmail         String   @default("") @map("contact_email")
+  contactEmailNorm     String   @default("") @map("contact_email_norm")
+  priorityRaw          String   @default("") @map("priority_raw")
+  reportedToLlRaw      String   @default("") @map("reported_to_ll_raw")
+  quoteRaw             String   @default("") @map("quote_raw")
+  signoffRaw           String   @default("") @map("signoff_raw")
+  repairRaw            String   @default("") @map("repair_raw")
+  scheduledRaw         String   @default("") @map("scheduled_raw")
+  organisedRaw         String   @default("") @map("organised_raw")
+  completionDateRaw    String   @default("") @map("completion_date_raw")
+  paymentRespRaw       String   @default("") @map("payment_resp_raw")
+  completionStatusRaw  String   @default("") @map("completion_status_raw")
+  rawJson              Json     @map("raw_json")
+  createdAt            DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt            DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  importRun WorkbookImportRun @relation(fields: [importRunId], references: [id], onDelete: Cascade)
+
+  @@unique([importRunId, rowNumber])
+  @@index([importRunId, itemId])
+  @@map("staging_maintenance_board_rows")
+}
+
+model StagingMaintenanceUpdateRow {
+  id            String   @id @default(uuid()) @db.Uuid
+  importRunId   String   @map("import_run_id") @db.Uuid
+  rowNumber     Int      @map("row_number")
+  isHeader      Boolean  @default(false) @map("is_header")
+  itemId        String   @default("") @map("item_id")
+  postId        String   @default("") @map("post_id")
+  parentPostId  String   @default("") @map("parent_post_id")
+  contentType   String   @default("") @map("content_type")
+  authorName    String   @default("") @map("author_name")
+  content       String   @default("")
+  likesCount    Int      @default(0) @map("likes_count")
+  rawJson       Json     @map("raw_json")
+  createdAt     DateTime @default(now()) @map("created_at") @db.Timestamptz(6)
+  updatedAt     DateTime @updatedAt @map("updated_at") @db.Timestamptz(6)
+
+  importRun WorkbookImportRun @relation(fields: [importRunId], references: [id], onDelete: Cascade)
+
+  @@unique([importRunId, rowNumber])
+  @@index([importRunId, itemId])
+  @@map("staging_maintenance_update_rows")
 }

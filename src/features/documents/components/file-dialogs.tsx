@@ -28,7 +28,11 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
-import { triggerMockPdfDownload } from "@/features/properties/shared/download-helper";
+import {
+  triggerMockPdfDownload,
+  triggerUrlFileDownload,
+} from "@/features/properties/shared/download-helper";
+import { IS_MOCK_MODE } from "@/lib/api-client";
 import { resolveCrossModulePropertyLink } from "@/features/properties/shared/resolve-property-link";
 import { SafePropertyLink } from "@/features/properties/shared/safe-property-link";
 import {
@@ -274,6 +278,7 @@ export function FileUploadDialog({
         accessRoles,
         notes,
         previewUrl,
+        file: item.file,
       });
 
       uploadedCount += 1;
@@ -900,15 +905,25 @@ export function FilePreviewDialog({
 }) {
   const handleDownload = () => {
     if (!file) return;
-    triggerMockPdfDownload(file.fileName, file.fileName, [
-      `Document Ref: ${file.documentRef}`,
-      `Type: ${file.fileType}`,
-      `Linked To: ${file.linkedLabel}`,
-      `Branch: ${file.branch}`,
-      `Uploaded On: ${file.uploadedOn} by ${file.uploadedBy}`,
-      `Access: ${file.accessRoles.join(", ")}`,
-    ]);
-    toast.success(`Downloaded ${file.fileName} (Mock preview)`);
+    if (file.previewUrl) {
+      void triggerUrlFileDownload(file.previewUrl, file.fileName)
+        .then(() => toast.success(`Downloaded ${file.fileName}`))
+        .catch(() => toast.error(`Unable to download ${file.fileName}`));
+      return;
+    }
+    if (IS_MOCK_MODE) {
+      triggerMockPdfDownload(file.fileName, file.fileName, [
+        `Document Ref: ${file.documentRef}`,
+        `Type: ${file.fileType}`,
+        `Linked To: ${file.linkedLabel}`,
+        `Branch: ${file.branch}`,
+        `Uploaded On: ${file.uploadedOn} by ${file.uploadedBy}`,
+        `Access: ${file.accessRoles.join(", ")}`,
+      ]);
+      toast.success(`Downloaded ${file.fileName} (Mock preview)`);
+      return;
+    }
+    toast.error(`Unable to download ${file.fileName}`);
   };
 
   return (
@@ -937,14 +952,20 @@ export function FilePreviewDialog({
               </DialogDescription>
             </DialogHeader>
 
-            {/* Preview Pane (Image preview if supported, honest fallback for mock PDF/DOCX) */}
             <div className="overflow-hidden rounded-xl border border-[#E5E7EB] bg-[#FAF8F4] p-4">
-              {file.previewUrl ? (
+              {file.previewUrl &&
+              (file.extension === "JPG" || file.extension === "PNG") ? (
                 /* eslint-disable-next-line @next/next/no-img-element */
                 <img
                   src={file.previewUrl}
                   alt={file.fileName}
                   className="mx-auto max-h-56 rounded-lg object-contain"
+                />
+              ) : file.previewUrl && file.extension === "PDF" ? (
+                <iframe
+                  src={file.previewUrl}
+                  title={file.fileName}
+                  className="h-56 w-full rounded-lg bg-white"
                 />
               ) : (
                 <div className="flex flex-col items-center justify-center rounded-lg border border-dashed border-[#DCD6CC] bg-white py-8 text-center">
@@ -956,8 +977,7 @@ export function FilePreviewDialog({
                     {file.fileName}
                   </p>
                   <p className="mt-1 max-w-xs text-xs text-[#667085]">
-                    Frontend mock document preview ({file.extension}). Live binary
-                    rendering will connect to document storage once backend APIs are active.
+                    Open or download this {file.extension} file to view the stored document.
                   </p>
                 </div>
               )}

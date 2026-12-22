@@ -3,15 +3,13 @@ services:
     image: postgres:16-alpine
     restart: unless-stopped
     environment:
-      POSTGRES_USER: premier
-      POSTGRES_PASSWORD: premier_dev_password
-      POSTGRES_DB: premier_properties
-    ports:
-      - "5432:5432"
+      POSTGRES_USER: ${POSTGRES_USER:-premier}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-premier_dev_password}
+      POSTGRES_DB: ${POSTGRES_DB:-premier_properties}
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U premier -d premier_properties"]
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-premier} -d ${POSTGRES_DB:-premier_properties}"]
       interval: 5s
       timeout: 5s
       retries: 10
@@ -19,8 +17,6 @@ services:
   redis:
     image: redis:7-alpine
     restart: unless-stopped
-    ports:
-      - "6379:6379"
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
@@ -31,16 +27,41 @@ services:
     build:
       context: ..
       dockerfile: docker/Dockerfile
+      args:
+        NEXT_PUBLIC_API_BASE_URL: /api/v1
+        NEXT_PUBLIC_USE_MOCK_DATA: "false"
     restart: unless-stopped
+    env_file:
+      - ../.env
     ports:
-      - "3000:3000"
+      - "127.0.0.1:3000:3000"
     environment:
-      DATABASE_URL: postgresql://premier:premier_dev_password@postgres:5432/premier_properties?schema=public
+      DATABASE_URL: postgresql://${POSTGRES_USER:-premier}:${POSTGRES_PASSWORD:-premier_dev_password}@postgres:5432/${POSTGRES_DB:-premier_properties}?schema=public
       REDIS_URL: redis://redis:6379
       NEXT_PUBLIC_API_BASE_URL: /api/v1
       NEXT_PUBLIC_USE_MOCK_DATA: "false"
-      AUTH_SECRET: ${AUTH_SECRET:-change-me-in-staging-and-prod}
-      DATA_ENCRYPTION_KEY: ${DATA_ENCRYPTION_KEY:-change-me-32-byte-secret}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  worker:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+      args:
+        NEXT_PUBLIC_API_BASE_URL: /api/v1
+        NEXT_PUBLIC_USE_MOCK_DATA: "false"
+    restart: unless-stopped
+    command: ["node", "./node_modules/tsx/dist/cli.mjs", "scripts/worker.ts"]
+    env_file:
+      - ../.env
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-premier}:${POSTGRES_PASSWORD:-premier_dev_password}@postgres:5432/${POSTGRES_DB:-premier_properties}?schema=public
+      REDIS_URL: redis://redis:6379
+      NEXT_PUBLIC_USE_MOCK_DATA: "false"
+      BULL_BOARD_PORT: "3001"
     depends_on:
       postgres:
         condition: service_healthy

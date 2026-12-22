@@ -1,0 +1,12 @@
+.git
+.github
+.next
+.local-storage
+node_modules
+coverage
+docs
+*.md
+.env
+.env.*
+!.env.example
+scripts/.2fa-secrets.json

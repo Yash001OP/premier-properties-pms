@@ -57,12 +57,16 @@ export function AddEmployeeView() {
             existingEmails={employees.map((e) => e.email)}
             submitLabel="Create Employee"
             onCancel={() => router.push("/admin/employees")}
-            onSubmit={(input) => {
-              const created = addEmployee(input);
-              toast.success(
-                `${getEmployeeFullName(created)} added to Employee Directory (${created.status}).`
-              );
-              router.push(`/admin/employees/${created.id}`);
+            onSubmit={async (input) => {
+              try {
+                const created = await addEmployee(input);
+                toast.success(
+                  `${getEmployeeFullName(created)} added to Employee Directory (${created.status}).`
+                );
+                router.push(`/admin/employees/${created.id}`);
+              } catch (error) {
+                toast.error(error instanceof Error ? error.message : "Unable to create employee.");
+              }
             }}
           />
         </Card>

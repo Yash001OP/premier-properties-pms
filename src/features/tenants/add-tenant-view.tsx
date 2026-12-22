@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useMemo, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useForm, useWatch } from "react-hook-form";
@@ -21,6 +21,10 @@ import {
 import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { useTenantsStore } from "@/features/tenants/context/tenants-store-context";
+import { propertiesService, unitsService } from "@/services/api";
+import { IS_MOCK_MODE } from "@/lib/api-client";
+import { inferBranchFromAddress } from "@/features/landlords/data/landlords-module-data";
+import type { PropertyUnitOption } from "@/features/tenants/data/tenants-module-data";
 import { useLandlordsStore } from "@/features/landlords/context/landlords-store-context";
 import {
   VerificationDocumentsSection,
@@ -134,7 +138,29 @@ export function AddTenantView() {
   const [privateCheckDrafts, setPrivateCheckDrafts] =
     useState<VerificationDocumentsDraftMap>({});
   const [uploadErrorId, setUploadErrorId] = useState<string | null>(null);
+  const [propertyCatalog, setPropertyCatalog] = useState<PropertyUnitOption[]>(
+    IS_MOCK_MODE ? PROPERTY_UNIT_CATALOG : []
+  );
   const uploadSeqRef = useRef(0);
+
+  useEffect(() => {
+    if (IS_MOCK_MODE) return;
+    Promise.all([propertiesService.list(), unitsService.list()])
+      .then(([properties, units]) => {
+        setPropertyCatalog(
+          properties.map((property) => ({
+            propertyId: property.id,
+            propertyName: property.title,
+            postcode: property.postcode,
+            branch: inferBranchFromAddress(property.city, property.postcode),
+            units: units
+              .filter((unit) => unit.propertyId === property.id)
+              .map((unit) => unit.unitNumber || unit.code),
+          }))
+        );
+      })
+      .catch(() => setPropertyCatalog([]));
+  }, []);
 
   const {
     register,
@@ -178,14 +204,14 @@ export function AddTenantView() {
   const selectedPropertyId = useWatch({ control, name: "propertyId" }) ?? "";
 
   const availableUnits = useMemo(() => {
-    const found = PROPERTY_UNIT_CATALOG.find((p) => p.propertyId === selectedPropertyId);
+    const found = propertyCatalog.find((p) => p.propertyId === selectedPropertyId);
     return found ? found.units : [];
-  }, [selectedPropertyId]);
+  }, [propertyCatalog, selectedPropertyId]);
 
   const handlePropertyChange = (nextPropertyId: string) => {
     setValue("propertyId", nextPropertyId, { shouldValidate: true });
     setValue("unitName", "", { shouldValidate: false });
-    const prop = PROPERTY_UNIT_CATALOG.find((p) => p.propertyId === nextPropertyId);
+    const prop = propertyCatalog.find((p) => p.propertyId === nextPropertyId);
     const matchedLandlord = findLandlordForProperty(
       landlords,
       nextPropertyId,
@@ -307,9 +333,9 @@ export function AddTenantView() {
     }, 350);
   };
 
-  const onSubmit = (values: AddTenantFormValues) => {
+  const onSubmit = async (values: AddTenantFormValues) => {
     const isPrivate = values.tenantType === "Private";
-    const created = addTenant({
+    const created = await addTenant({
       title: values.title,
       firstName: values.firstName,
       lastName: values.lastName,
@@ -651,7 +677,7 @@ export function AddTenantView() {
                     className={fieldInputClass}
                   >
                     <option value="">Select property</option>
-                    {PROPERTY_UNIT_CATALOG.map((prop) => (
+                    {propertyCatalog.map((prop) => (
                       <option key={prop.propertyId} value={prop.propertyId}>
                         {prop.propertyName} ({prop.branch})
                       </option>

@@ -12,7 +12,7 @@ const codeSchema = z.object({
 });
 
 export const GET = withApiHandler(async (request) => {
-  const ctx = await requireAuth(request);
+  const ctx = await requireAuth(request, { allowUnverifiedMfa: true });
   const setup = await initiateTwoFactorSetup(ctx);
   return ok(setup);
 });
@@ -22,7 +22,7 @@ export const POST = withApiHandler(async (request, _ctx, requestId) => {
   const body = await parseJsonBody(request, codeSchema);
 
   if (action === "confirm") {
-    const ctx = await requireAuth(request);
+    const ctx = await requireAuth(request, { allowUnverifiedMfa: true });
     const result = await confirmTwoFactorSetup(ctx, body.code, requestId);
     return ok(result);
   }

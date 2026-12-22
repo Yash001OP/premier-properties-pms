@@ -136,7 +136,7 @@ export function AttachInvoiceView({ jobId }: { jobId: string }) {
     setUploadProgress(40);
     window.setTimeout(() => setUploadProgress(85), 160);
     window.setTimeout(() => {
-      attachInvoice(job.id, {
+      void attachInvoice(job.id, {
         invoiceNumber,
         invoiceDate,
         finalAmount: amountNum,

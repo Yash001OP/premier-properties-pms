@@ -543,10 +543,14 @@ export function BranchesView() {
               existingCodes={branches.map((b) => b.code)}
               submitLabel="Create Branch"
               onCancel={() => setActiveTab("list")}
-              onSubmit={(input) => {
-                const created = addBranch(input);
-                toast.success(`${created.name} (${created.code}) created.`);
-                setActiveTab("list");
+              onSubmit={async (input) => {
+                try {
+                  const created = await addBranch(input);
+                  toast.success(`${created.name} (${created.code}) created.`);
+                  setActiveTab("list");
+                } catch (error) {
+                  toast.error(error instanceof Error ? error.message : "Unable to create branch.");
+                }
               }}
             />
           </Card>

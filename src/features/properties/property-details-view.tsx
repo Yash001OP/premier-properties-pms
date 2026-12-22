@@ -150,6 +150,11 @@ function formatProvenanceBadge(provenance: DataProvenance): {
         label: "Session Preview (Unsaved)",
         className: "bg-[#F5F3FF] text-[#6D28D9] border-[#DDD6FE]",
       };
+    case "api_record":
+      return {
+        label: "Live Record",
+        className: "bg-[#ECFDF5] text-[#15803D] border-[#BBF7D0]",
+      };
   }
 }
 
@@ -434,6 +439,7 @@ function SingleRentablePropertyView({
         } else {
           setBuildingGroup(null);
         }
+        if (active) setRefreshTick((t) => t + 1);
       })
       .finally(() => {
         if (active) setLoading(false);

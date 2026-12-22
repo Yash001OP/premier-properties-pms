@@ -18,7 +18,12 @@ import {
   buildBranchWhereFilter,
 } from "@/server/authorization/policy";
 import { recordAuditLog } from "@/server/audit/audit.service";
-import { NotFoundError } from "@/server/http/errors";
+import { BusinessRuleError, NotFoundError } from "@/server/http/errors";
+import {
+  assertLeaseDateOrder,
+  assertNoLeaseOverlap,
+} from "@/server/modules/tenants/lease-rules";
+import { enqueueEntityFolderTree } from "@/server/modules/documents/folder-tree";
 import { formatDateOnly, toNumber } from "@/server/modules/common/mappers";
 import type {
   LeaseRecord,
@@ -67,6 +72,39 @@ export const createLeaseSchema = z.object({
   status: z
     .enum(["Active", "Expiring Soon", "Pending Renewal", "Expired", "Terminated"])
     .default("Active"),
+});
+
+export const updateTenantSchema = z.object({
+  name: z.string().trim().min(2).max(160).optional(),
+  email: z.string().trim().email().optional(),
+  phone: z.string().trim().min(3).max(40).optional(),
+  emergencyContactName: z.string().trim().nullable().optional(),
+  emergencyContactPhone: z.string().trim().nullable().optional(),
+  dateOfBirth: z.string().nullable().optional(),
+  status: z.enum(["Active", "Notice Given", "Arrears", "Former"]).optional(),
+  rightToRentVerified: z.boolean().optional(),
+});
+
+export const updateLeaseSchema = z.object({
+  startDate: z.string().optional(),
+  endDate: z.string().optional(),
+  monthlyRent: z.coerce.number().min(0).optional(),
+  depositAmount: z.coerce.number().min(0).optional(),
+  status: z
+    .enum(["Active", "Expiring Soon", "Pending Renewal", "Expired", "Terminated"])
+    .optional(),
+});
+
+export const renewLeaseSchema = z.object({
+  startDate: z.string(),
+  endDate: z.string(),
+  monthlyRent: z.coerce.number().min(0),
+});
+
+export const recordNoticeSchema = z.object({
+  noticeDate: z.string(),
+  moveOutDate: z.string(),
+  reason: z.string().trim().min(1).max(500),
 });
 
 // ============================================================================
@@ -178,6 +216,7 @@ export function mapLeaseDto(l: LeaseWithRelations): LeaseRecord {
     depositAmount: toNumber(l.depositAmount),
     depositScheme: fromPrismaDepositScheme(l.depositScheme),
     status: fromPrismaLeaseStatus(l.status),
+    eSignStatus: l.eSignStatus,
   };
 }
 
@@ -185,11 +224,7 @@ export function mapLeaseDto(l: LeaseWithRelations): LeaseRecord {
 // Service Functions
 // ============================================================================
 
-/**
- * Supports Requirement Clarification #01:
- * Partial text search across tenant name, property address, postcode, phone, email,
- * council placement reference, and auto-generated Tenant ID (e.g. T-000123).
- */
+
 export async function listTenants(
   ctx: AuthContext,
   filters: { branchId?: string; search?: string; type?: string } = {}
@@ -291,6 +326,15 @@ export async function createTenant(
     return tenant;
   });
 
+  await enqueueEntityFolderTree({
+    companyId: ctx.companyId,
+    ownerType: "TENANT",
+    ownerId: created.id,
+    code: created.code,
+    name: created.fullName,
+    createdByUserId: ctx.userId,
+  });
+
   return mapTenantDto(created);
 }
 
@@ -317,7 +361,31 @@ export async function listLeases(
     orderBy: { endDate: "asc" },
   });
 
-  return rows.map(mapLeaseDto);
+  const mapped = rows.map(mapLeaseDto);
+  if ((process.env.NEXT_PUBLIC_USE_MOCK_DATA ?? "true") !== "false" || mapped.length === 0) {
+    return mapped;
+  }
+
+  const agreements = await prisma.externalAgreement.findMany({
+    where: {
+      companyId: ctx.companyId,
+      entityType: "LEASE",
+      entityId: { in: mapped.map((row) => row.id) },
+      NOT: { agreementId: { startsWith: "adobe-sandbox-" } },
+    },
+    orderBy: { createdAt: "desc" },
+  });
+  const latestByLease = new Map<string, (typeof agreements)[number]>();
+  for (const agreement of agreements) {
+    if (!latestByLease.has(agreement.entityId)) {
+      latestByLease.set(agreement.entityId, agreement);
+    }
+  }
+
+  return mapped.map((row) => ({
+    ...row,
+    eSignStatus: latestByLease.get(row.id)?.status ?? "NONE",
+  }));
 }
 
 export async function createLease(
@@ -332,92 +400,106 @@ export async function createLease(
   });
   if (!property) throw new NotFoundError("Property");
   assertBranchAccess(ctx, property.branchId);
+  assertLeaseDateOrder(input.startDate, input.endDate);
 
-  let tenant = input.tenantId
-    ? await prisma.tenant.findFirst({
-        where: { id: input.tenantId, companyId: ctx.companyId, deletedAt: null },
-      })
-    : null;
+  const created = await withTransaction(async (tx) => {
+    let tenant = input.tenantId
+      ? await tx.tenant.findFirst({
+          where: { id: input.tenantId, companyId: ctx.companyId, deletedAt: null },
+        })
+      : null;
 
-  if (!tenant && input.tenantName) {
-    tenant = await prisma.tenant.findFirst({
-      where: {
-        companyId: ctx.companyId,
-        fullName: { equals: input.tenantName, mode: "insensitive" },
-        deletedAt: null,
-      },
-    });
-  }
-
-  if (!tenant) {
-    if (!input.tenantName) {
-      throw new NotFoundError("Tenant");
-    }
-    const tCount = await prisma.tenant.count({ where: { companyId: ctx.companyId } });
-    const parts = input.tenantName.trim().split(/\s+/);
-    tenant = await prisma.tenant.create({
-      data: {
-        companyId: ctx.companyId,
-        branchId: property.branchId,
-        propertyId: property.id,
-        unitCode: input.unitCode ?? "",
-        code: `T-${String(101 + tCount).padStart(6, "0")}`,
-        firstName: parts[0] || input.tenantName,
-        lastName: parts.slice(1).join(" ") || "-",
-        fullName: input.tenantName,
-        type:
-          input.tenancyType === "COUNCIL_TA"
-            ? TenantType.COUNCIL_HOUSING
-            : input.tenancyType === "CORPORATE"
-            ? TenantType.CORPORATE
-            : TenantType.PRIVATE,
-        email: `${input.tenantName.toLowerCase().replace(/[^a-z0-9]+/g, ".")}@tenant.local`,
-        phone: "07700 000000",
-        monthlyRent: input.monthlyRent,
-      },
-    });
-  }
-
-  let unit = input.unitId
-    ? await prisma.unit.findFirst({
-        where: { id: input.unitId, propertyId: property.id, deletedAt: null },
-      })
-    : await prisma.unit.findFirst({
+    if (!tenant && input.tenantName) {
+      tenant = await tx.tenant.findFirst({
         where: {
-          propertyId: property.id,
-          ...(input.unitCode ? { code: input.unitCode } : {}),
+          companyId: ctx.companyId,
+          fullName: { equals: input.tenantName, mode: "insensitive" },
           deletedAt: null,
         },
       });
+    }
 
-  if (!unit) {
-    unit = await prisma.unit.findFirst({
-      where: { propertyId: property.id, deletedAt: null },
+    if (!tenant) {
+      if (!input.tenantName) {
+        throw new NotFoundError("Tenant");
+      }
+      const tCount = await tx.tenant.count({ where: { companyId: ctx.companyId } });
+      const parts = input.tenantName.trim().split(/\s+/);
+      tenant = await tx.tenant.create({
+        data: {
+          companyId: ctx.companyId,
+          branchId: property.branchId,
+          propertyId: property.id,
+          unitCode: input.unitCode ?? "",
+          code: `T-${String(101 + tCount).padStart(6, "0")}`,
+          firstName: parts[0] || input.tenantName,
+          lastName: parts.slice(1).join(" ") || "-",
+          fullName: input.tenantName,
+          type:
+            input.tenancyType === "COUNCIL_TA"
+              ? TenantType.COUNCIL_HOUSING
+              : input.tenancyType === "CORPORATE"
+              ? TenantType.CORPORATE
+              : TenantType.PRIVATE,
+          email: `${input.tenantName.toLowerCase().replace(/[^a-z0-9]+/g, ".")}@tenant.local`,
+          phone: "07700 000000",
+          monthlyRent: input.monthlyRent,
+        },
+      });
+    }
+
+    let unit = input.unitId
+      ? await tx.unit.findFirst({
+          where: { id: input.unitId, propertyId: property.id, deletedAt: null },
+        })
+      : await tx.unit.findFirst({
+          where: {
+            propertyId: property.id,
+            ...(input.unitCode ? { code: input.unitCode } : {}),
+            deletedAt: null,
+          },
+        });
+
+    if (!unit) {
+      unit = await tx.unit.findFirst({
+        where: { propertyId: property.id, deletedAt: null },
+      });
+    }
+
+    if (!unit) {
+      unit = await tx.unit.create({
+        data: {
+          companyId: ctx.companyId,
+          propertyId: property.id,
+          branchId: property.branchId,
+          code: input.unitCode || `U-${property.code}-01`,
+          unitNumber: input.unitCode || "Whole Property",
+          bedrooms: property.bedrooms,
+          bathrooms: property.bathrooms,
+          monthlyRent: input.monthlyRent,
+          targetRent: input.monthlyRent,
+          depositAmount: input.depositAmount,
+          status: UnitStatus.AVAILABLE,
+        },
+      });
+    }
+
+    const overlapping = await tx.lease.findMany({
+      where: { unitId: unit.id, companyId: ctx.companyId, deletedAt: null },
+      select: { id: true, startDate: true, endDate: true, status: true },
     });
-  }
-
-  if (!unit) {
-    unit = await prisma.unit.create({
-      data: {
-        companyId: ctx.companyId,
-        propertyId: property.id,
-        branchId: property.branchId,
-        code: input.unitCode || `U-${property.code}-01`,
-        unitNumber: input.unitCode || "Whole Property",
-        bedrooms: property.bedrooms,
-        bathrooms: property.bathrooms,
-        monthlyRent: input.monthlyRent,
-        targetRent: input.monthlyRent,
-        depositAmount: input.depositAmount,
-        status: UnitStatus.AVAILABLE,
+    assertNoLeaseOverlap(
+      {
+        startDate: new Date(input.startDate),
+        endDate: new Date(input.endDate),
+        status: toPrismaLeaseStatus(input.status),
       },
-    });
-  }
+      overlapping
+    );
 
-  const count = await prisma.lease.count({ where: { companyId: ctx.companyId } });
-  const leaseNumber = `LSE-2026-${String(201 + count)}`;
+    const count = await tx.lease.count({ where: { companyId: ctx.companyId } });
+    const leaseNumber = `LSE-2026-${String(201 + count)}`;
 
-  const created = await withTransaction(async (tx) => {
     const lease = await tx.lease.create({
       data: {
         companyId: ctx.companyId,
@@ -520,4 +602,255 @@ export async function createLease(
   });
 
   return mapLeaseDto(created);
+}
+
+export async function getTenant(ctx: AuthContext, id: string): Promise<Tenant> {
+  assertPermission(ctx, "tenants:view");
+  const tenant = await prisma.tenant.findFirst({
+    where: { id, companyId: ctx.companyId, deletedAt: null },
+    include: { branch: true, property: true },
+  });
+  if (!tenant) throw new NotFoundError("Tenant");
+  assertBranchAccess(ctx, tenant.branchId);
+  return mapTenantDto(tenant);
+}
+
+export async function updateTenant(
+  ctx: AuthContext,
+  id: string,
+  input: z.infer<typeof updateTenantSchema>,
+  requestId: string
+): Promise<Tenant> {
+  assertPermission(ctx, "tenants:write");
+  const existing = await prisma.tenant.findFirst({
+    where: { id, companyId: ctx.companyId, deletedAt: null },
+    include: { branch: true, property: true },
+  });
+  if (!existing) throw new NotFoundError("Tenant");
+  assertBranchAccess(ctx, existing.branchId);
+
+  const name = input.name?.trim();
+  const parts = name ? name.split(/\s+/) : null;
+  const updated = await withTransaction(async (tx) => {
+    const tenant = await tx.tenant.update({
+      where: { id: existing.id },
+      data: {
+        ...(name
+          ? {
+              fullName: name,
+              firstName: parts?.[0] || name,
+              lastName: parts && parts.length > 1 ? parts.slice(1).join(" ") : existing.lastName,
+            }
+          : {}),
+        ...(input.email ? { email: input.email.toLowerCase() } : {}),
+        ...(input.phone ? { phone: input.phone } : {}),
+        ...(input.emergencyContactName !== undefined
+          ? { emergencyContactName: input.emergencyContactName }
+          : {}),
+        ...(input.emergencyContactPhone !== undefined
+          ? { emergencyContactPhone: input.emergencyContactPhone }
+          : {}),
+        ...(input.dateOfBirth !== undefined
+          ? { dateOfBirth: input.dateOfBirth ? new Date(input.dateOfBirth) : null }
+          : {}),
+        ...(input.status ? { status: toPrismaTenantStatus(input.status) } : {}),
+        ...(input.rightToRentVerified !== undefined
+          ? { rightToRentVerified: input.rightToRentVerified }
+          : {}),
+      },
+      include: { branch: true, property: true },
+    });
+
+    await recordAuditLog(
+      {
+        companyId: ctx.companyId,
+        branchId: tenant.branchId,
+        actorUserId: ctx.userId,
+        action: "tenant.update",
+        entityType: "Tenant",
+        entityId: tenant.id,
+        beforeJson: {
+          fullName: existing.fullName,
+          email: existing.email,
+          phone: existing.phone,
+          status: existing.status,
+        },
+        afterJson: {
+          fullName: tenant.fullName,
+          email: tenant.email,
+          phone: tenant.phone,
+          status: tenant.status,
+        },
+        ip: ctx.ip,
+        userAgent: ctx.userAgent,
+        requestId,
+      },
+      tx
+    );
+    return tenant;
+  });
+
+  return mapTenantDto(updated);
+}
+
+export async function getLease(ctx: AuthContext, id: string): Promise<LeaseRecord> {
+  assertPermission(ctx, "tenants:view");
+  const lease = await prisma.lease.findFirst({
+    where: { id, companyId: ctx.companyId, deletedAt: null },
+    include: { property: true, unit: true, primaryTenant: true, landlord: true },
+  });
+  if (!lease) throw new NotFoundError("Lease");
+  assertBranchAccess(ctx, lease.branchId);
+  return mapLeaseDto(lease);
+}
+
+export async function updateLease(
+  ctx: AuthContext,
+  id: string,
+  input: z.infer<typeof updateLeaseSchema>,
+  requestId: string
+): Promise<LeaseRecord> {
+  assertPermission(ctx, "tenants:write");
+  const existing = await prisma.lease.findFirst({
+    where: { id, companyId: ctx.companyId, deletedAt: null },
+  });
+  if (!existing) throw new NotFoundError("Lease");
+  assertBranchAccess(ctx, existing.branchId);
+
+  const nextStart = input.startDate ? new Date(input.startDate) : existing.startDate;
+  const nextEnd = input.endDate ? new Date(input.endDate) : existing.endDate;
+  const nextStatus = input.status ? toPrismaLeaseStatus(input.status) : existing.status;
+  assertLeaseDateOrder(nextStart, nextEnd);
+
+  const overlapping = await prisma.lease.findMany({
+    where: {
+      unitId: existing.unitId,
+      companyId: ctx.companyId,
+      deletedAt: null,
+    },
+    select: { id: true, startDate: true, endDate: true, status: true },
+  });
+  assertNoLeaseOverlap(
+    { startDate: nextStart, endDate: nextEnd, status: nextStatus },
+    overlapping,
+    existing.id
+  );
+
+  const updated = await withTransaction(async (tx) => {
+    const lease = await tx.lease.update({
+      where: { id: existing.id },
+      data: {
+        ...(input.startDate ? { startDate: nextStart } : {}),
+        ...(input.endDate ? { endDate: nextEnd } : {}),
+        ...(input.monthlyRent !== undefined ? { rentAmount: input.monthlyRent } : {}),
+        ...(input.depositAmount !== undefined ? { depositAmount: input.depositAmount } : {}),
+        ...(input.status ? { status: nextStatus } : {}),
+      },
+      include: { property: true, unit: true, primaryTenant: true, landlord: true },
+    });
+
+    if (input.monthlyRent !== undefined) {
+      await tx.tenant.update({
+        where: { id: existing.primaryTenantId },
+        data: { monthlyRent: input.monthlyRent },
+      });
+    }
+
+    await recordAuditLog(
+      {
+        companyId: ctx.companyId,
+        branchId: lease.branchId,
+        actorUserId: ctx.userId,
+        action: "lease.update",
+        entityType: "Lease",
+        entityId: lease.id,
+        beforeJson: {
+          startDate: existing.startDate,
+          endDate: existing.endDate,
+          rentAmount: existing.rentAmount,
+          depositAmount: existing.depositAmount,
+          status: existing.status,
+        },
+        afterJson: {
+          startDate: lease.startDate,
+          endDate: lease.endDate,
+          rentAmount: lease.rentAmount,
+          depositAmount: lease.depositAmount,
+          status: lease.status,
+        },
+        ip: ctx.ip,
+        userAgent: ctx.userAgent,
+        requestId,
+      },
+      tx
+    );
+    return lease;
+  });
+
+  return mapLeaseDto(updated);
+}
+
+export async function renewLease(
+  ctx: AuthContext,
+  id: string,
+  input: z.infer<typeof renewLeaseSchema>,
+  requestId: string
+): Promise<LeaseRecord> {
+  return updateLease(
+    ctx,
+    id,
+    {
+      startDate: input.startDate,
+      endDate: input.endDate,
+      monthlyRent: input.monthlyRent,
+      status: "Active",
+    },
+    requestId
+  );
+}
+
+export async function recordTenantNotice(
+  ctx: AuthContext,
+  tenantId: string,
+  input: z.infer<typeof recordNoticeSchema>,
+  requestId: string
+): Promise<Tenant> {
+  assertPermission(ctx, "tenants:write");
+  const existing = await prisma.tenant.findFirst({
+    where: { id: tenantId, companyId: ctx.companyId, deletedAt: null },
+    include: { branch: true, property: true },
+  });
+  if (!existing) throw new NotFoundError("Tenant");
+  assertBranchAccess(ctx, existing.branchId);
+
+  const updated = await withTransaction(async (tx) => {
+    const tenant = await tx.tenant.update({
+      where: { id: existing.id },
+      data: { status: toPrismaTenantStatus("Notice Given") },
+      include: { branch: true, property: true },
+    });
+    await tx.lease.updateMany({
+      where: { primaryTenantId: tenantId, companyId: ctx.companyId, deletedAt: null },
+      data: { status: LeaseStatus.PENDING_RENEWAL },
+    });
+    await recordAuditLog(
+      {
+        companyId: ctx.companyId,
+        branchId: tenant.branchId,
+        actorUserId: ctx.userId,
+        action: "tenant.notice",
+        entityType: "Tenant",
+        entityId: tenant.id,
+        beforeJson: { status: existing.status },
+        afterJson: input,
+        ip: ctx.ip,
+        userAgent: ctx.userAgent,
+        requestId,
+      },
+      tx
+    );
+    return tenant;
+  });
+
+  return mapTenantDto(updated);
 }

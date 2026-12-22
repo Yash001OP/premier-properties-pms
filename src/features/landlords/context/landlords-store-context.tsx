@@ -1,7 +1,10 @@
 "use client";
 
-import React, { createContext, useCallback, useContext, useState } from "react";
+import React, { createContext, useCallback, useContext, useEffect, useState } from "react";
 import { API_BASE_URL, IS_MOCK_MODE } from "@/lib/api-client";
+import { useBranch } from "@/hooks/use-branch";
+import { filesService, landlordsService, propertiesService } from "@/services/api";
+import { mapApiLandlordToRecord } from "@/features/landlords/lib/map-api-landlord";
 import {
   INITIAL_LANDLORDS_DATA,
   inferBranchFromAddress,
@@ -34,6 +37,7 @@ async function uploadLandlordFileToBackend(
     category: string;
     landlordId: string;
     entityReference: string;
+    branchId?: string;
   }
 ): Promise<{ id?: string; webViewUrl?: string | null } | null> {
   if (IS_MOCK_MODE) return null;
@@ -44,6 +48,7 @@ async function uploadLandlordFileToBackend(
   form.append("entityType", "Landlord");
   form.append("ownerId", meta.landlordId);
   form.append("entityReference", meta.entityReference);
+  if (meta.branchId) form.append("branchId", meta.branchId);
 
   const response = await fetch(`${API_BASE_URL}/files`, {
     method: "POST",
@@ -115,6 +120,7 @@ export interface UploadLandlordDocumentPayload {
 
 interface LandlordsStoreContextValue {
   landlords: LandlordRecord[];
+  landlordsReady: boolean;
   getLandlordById: (landlordId: string) => LandlordRecord | undefined;
   addLandlord: (payload: CreateLandlordPayload) => LandlordRecord;
   updateLandlord: (landlordId: string, payload: UpdateLandlordPayload) => void;
@@ -152,7 +158,39 @@ function todayUkLabel(): string {
 }
 
 export function LandlordsStoreProvider({ children }: { children: React.ReactNode }) {
-  const [landlords, setLandlords] = useState<LandlordRecord[]>(INITIAL_LANDLORDS_DATA);
+  const { activeBranchId, hasBranchAssignment, branches } = useBranch();
+  const [landlords, setLandlords] = useState<LandlordRecord[]>(
+    IS_MOCK_MODE ? INITIAL_LANDLORDS_DATA : []
+  );
+  const [landlordsReady, setLandlordsReady] = useState(IS_MOCK_MODE);
+
+  useEffect(() => {
+    if (IS_MOCK_MODE || !hasBranchAssignment) {
+      if (IS_MOCK_MODE) setLandlordsReady(true);
+      return;
+    }
+    let active = true;
+    setLandlordsReady(false);
+    const branchId = activeBranchId === "all" ? undefined : activeBranchId;
+    Promise.all([
+      landlordsService.list(branchId),
+      propertiesService.list(branchId),
+      filesService.list(branchId).catch(() => []),
+    ])
+      .then(([rows, properties, documents]) => {
+        if (!active) return;
+        setLandlords(rows.map((row) => mapApiLandlordToRecord(row, properties, documents)));
+      })
+      .catch(() => {
+        if (active) setLandlords([]);
+      })
+      .finally(() => {
+        if (active) setLandlordsReady(true);
+      });
+    return () => {
+      active = false;
+    };
+  }, [activeBranchId, hasBranchAssignment]);
 
   const getLandlordById = useCallback(
     (landlordId: string) => {
@@ -162,7 +200,7 @@ export function LandlordsStoreProvider({ children }: { children: React.ReactNode
           (l) =>
             l.id.toLowerCase() === normalized ||
             l.landlordCode.toLowerCase() === normalized
-        ) ?? landlords[0]
+        ) ?? (IS_MOCK_MODE ? landlords[0] : undefined)
       );
     },
     [landlords]
@@ -180,14 +218,6 @@ export function LandlordsStoreProvider({ children }: { children: React.ReactNode
         payload.verificationDocuments ?? []
       ).map((doc, idx) => {
         const docId = `${id}-ver-${idx + 1}`;
-        if (!IS_MOCK_MODE && doc.file) {
-          void uploadLandlordFileToBackend(doc.file, {
-            name: doc.name,
-            category: doc.slot,
-            landlordId: id,
-            entityReference: `${code} — ${payload.fullName.trim()}`,
-          });
-        }
         return {
           id: docId,
           name: doc.name,
@@ -234,14 +264,88 @@ export function LandlordsStoreProvider({ children }: { children: React.ReactNode
         documents: initialVerificationDocs,
       };
 
+      if (!IS_MOCK_MODE) {
+        const branchId =
+          branches.find((b) => b.id === activeBranchId)?.id ??
+          branches[0]?.id;
+        if (branchId) {
+          const end = new Date();
+          end.setFullYear(end.getFullYear() + 1);
+          void landlordsService
+            .create({
+              name: payload.fullName.trim(),
+              companyName:
+                payload.landlordType === "Company" ? payload.fullName.trim() : null,
+              email: payload.email.trim(),
+              phone: payload.phone.trim(),
+              postalAddress: `${payload.addressLine1.trim()}, ${payload.townCity.trim()} ${payload.postcode.trim()}`,
+              branchId,
+              contractType: "Full Management",
+              contractEndDate: end.toISOString().slice(0, 10),
+              status: "Active",
+              bankDetails: {
+                accountName: payload.accountName.trim(),
+                sortCode: payload.sortCode.trim(),
+                accountNumber: payload.accountNumber.trim(),
+              },
+            })
+            .then(async (created) => {
+              const uploadedDocs: LandlordDocumentRecord[] = [];
+              for (const doc of payload.verificationDocuments ?? []) {
+                if (!doc.file) continue;
+                const uploaded = await uploadLandlordFileToBackend(doc.file, {
+                  name: doc.name,
+                  category: doc.slot,
+                  landlordId: created.id,
+                  entityReference: `${created.code} — ${created.name}`,
+                  branchId,
+                });
+                if (uploaded?.id) {
+                  uploadedDocs.push({
+                    id: uploaded.id,
+                    name: doc.name,
+                    category: doc.slot,
+                    verificationSlot: doc.slot,
+                    uploadedDate: today,
+                    uploadedBy: "Current User",
+                    access: "Confidential",
+                    fileSize: doc.fileSize,
+                    previewUrl:
+                      uploaded.webViewUrl ?? `/api/v1/files/${uploaded.id}/download`,
+                  });
+                }
+              }
+              setLandlords((prev) => [
+                {
+                  ...mapApiLandlordToRecord(created),
+                  documents: uploadedDocs,
+                },
+                ...prev.filter((item) => item.id !== created.id && item.id !== id),
+              ]);
+            })
+            .catch(() => {});
+        }
+      }
+
       setLandlords((prev) => [newRecord, ...prev]);
       return newRecord;
     },
-    [landlords.length]
+    [activeBranchId, branches, landlords.length]
   );
 
   const updateLandlord = useCallback(
     (landlordId: string, payload: UpdateLandlordPayload) => {
+      if (!IS_MOCK_MODE) {
+        void landlordsService
+          .update(landlordId, {
+            name: payload.fullName.trim(),
+            email: payload.email.trim(),
+            phone: payload.phone.trim(),
+            postalAddress: `${payload.addressLine1.trim()}, ${payload.townCity.trim()} ${payload.postcode.trim()}`,
+            status: payload.status === "Archived" ? "Inactive" : "Active",
+          })
+          .catch(() => {});
+      }
       setLandlords((prev) =>
         prev.map((item) => {
           if (item.id !== landlordId) return item;
@@ -278,6 +382,11 @@ export function LandlordsStoreProvider({ children }: { children: React.ReactNode
 
   const setLandlordStatus = useCallback(
     (landlordId: string, status: LandlordRecordStatus) => {
+      if (!IS_MOCK_MODE) {
+        void landlordsService
+          .update(landlordId, { status: status === "Archived" ? "Inactive" : "Active" })
+          .catch(() => {});
+      }
       setLandlords((prev) =>
         prev.map((item) => (item.id === landlordId ? { ...item, status } : item))
       );
@@ -288,11 +397,41 @@ export function LandlordsStoreProvider({ children }: { children: React.ReactNode
   const uploadLandlordDocument = useCallback(
     (landlordId: string, payload: UploadLandlordDocumentPayload) => {
       const today = todayUkLabel();
+      const tempId = `${landlordId}-doc-${Date.now()}`;
+      if (!IS_MOCK_MODE && payload.file) {
+        void uploadLandlordFileToBackend(payload.file, {
+          name: payload.name,
+          category: payload.category,
+          landlordId,
+          entityReference: landlordId,
+        }).then((uploaded) => {
+          if (!uploaded?.id) return;
+          setLandlords((prev) =>
+            prev.map((item) => {
+              if (item.id !== landlordId) return item;
+              return {
+                ...item,
+                documents: item.documents.map((doc) =>
+                  doc.id === tempId
+                    ? {
+                        ...doc,
+                        id: uploaded.id as string,
+                        previewUrl:
+                          uploaded.webViewUrl ??
+                          `/api/v1/files/${uploaded.id}/download`,
+                      }
+                    : doc
+                ),
+              };
+            })
+          );
+        });
+      }
       setLandlords((prev) =>
         prev.map((item) => {
           if (item.id !== landlordId) return item;
           const nextDoc: LandlordDocumentRecord = {
-            id: `${item.id}-doc-${Date.now()}-${item.documents.length + 1}`,
+            id: tempId,
             name: payload.name,
             category: payload.category,
             verificationSlot: payload.verificationSlot,
@@ -380,6 +519,7 @@ export function LandlordsStoreProvider({ children }: { children: React.ReactNode
     <LandlordsStoreContext.Provider
       value={{
         landlords,
+        landlordsReady,
         getLandlordById,
         addLandlord,
         updateLandlord,

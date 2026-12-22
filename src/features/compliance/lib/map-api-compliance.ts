@@ -1,6 +1,7 @@
 import type { ComplianceItem } from "@/types/entities";
 import {
   buildDefaultReminderRules,
+  calculateDaysRemaining,
   formatUkDate,
   todayIsoDate,
   type ComplianceBranch,
@@ -45,7 +46,7 @@ export function mapApiComplianceItemToRecord(item: ComplianceItem): ComplianceRe
   return {
     id: item.id,
     recordCode: item.certificateNumber || item.id.slice(0, 8).toUpperCase(),
-    recordType: "Certificate",
+    recordType: "Compliance",
     certificateType: mapCertificateLabel(item.certificateType),
     propertyId: item.propertyId,
     propertyName: item.propertyTitle,
@@ -59,7 +60,7 @@ export function mapApiComplianceItemToRecord(item: ComplianceItem): ComplianceRe
     currentDocument: doc,
     documents: [doc],
     renewalHistory: [],
-    reminders: buildDefaultReminderRules(),
+    reminders: buildDefaultReminderRules(item.id, calculateDaysRemaining(expiryDate)),
     reminderHistory: [],
     auditTrail: [
       {

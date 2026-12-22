@@ -1,6 +1,22 @@
 "use client";
 
-import React, { createContext, useCallback, useContext, useMemo, useRef, useState } from "react";
+import React, {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
+import { API_BASE_URL, IS_MOCK_MODE } from "@/lib/api-client";
+import { useBranch } from "@/hooks/use-branch";
+import { filesService, notificationsService } from "@/services/api";
+import {
+  mapApiDocumentToFileRecord,
+  mapManagedFileTypeToApiCategory,
+} from "@/features/documents/lib/map-api-document";
+import type { NotificationItem } from "@/types/entities";
 import {
   INITIAL_FILES_RECORDS,
   INITIAL_KPI_BASELINE,
@@ -31,6 +47,8 @@ export interface UploadFilePayload {
   accessRoles: string[];
   notes?: string;
   previewUrl?: string;
+  file?: File;
+  branchId?: string;
 }
 
 export interface UpsertTemplatePayload {
@@ -144,16 +162,73 @@ const INITIAL_BUCKET_COUNTS = INITIAL_FILES_RECORDS.reduce(
   }
 );
 
+function mapNotificationItem(item: NotificationItem): NotificationRecord {
+  const category =
+    item.category === "Compliance"
+      ? "Expiring Certificates"
+      : item.category === "Finance"
+        ? "Overdue Rent"
+        : item.category === "Maintenance"
+          ? "Maintenance"
+          : item.category === "Tenancy"
+            ? "Lease / Contract Expiries"
+            : "Other";
+  return {
+    id: item.id,
+    category,
+    badgeLabel: item.category,
+    title: item.title,
+    description: item.message,
+    relatedLabel: item.category,
+    viewRecordHref: item.href,
+    recipientDepartment: "Operations",
+    dateTimeLabel: item.timestamp,
+    read: item.read,
+    severity:
+      item.severity === "critical"
+        ? "danger"
+        : item.severity === "warning"
+          ? "warning"
+          : item.severity === "success"
+            ? "success"
+            : "info",
+    detailsSummary: item.message,
+  };
+}
+
 export function FilesNotificationsProvider({
   children,
 }: {
   children: React.ReactNode;
 }) {
-  const [files, setFiles] = useState<FileRepositoryRecord[]>(INITIAL_FILES_RECORDS);
+  const { activeBranchId, hasBranchAssignment } = useBranch();
+  const [files, setFiles] = useState<FileRepositoryRecord[]>(
+    IS_MOCK_MODE ? INITIAL_FILES_RECORDS : []
+  );
   const nextFileSeqRef = useRef<number>(27 + INITIAL_FILES_RECORDS.length);
   const [notifications, setNotifications] = useState<NotificationRecord[]>(
-    INITIAL_NOTIFICATIONS_DATA
+    IS_MOCK_MODE ? INITIAL_NOTIFICATIONS_DATA : []
   );
+
+  useEffect(() => {
+    if (IS_MOCK_MODE || !hasBranchAssignment) return;
+    let active = true;
+    const branchId = activeBranchId === "all" ? undefined : activeBranchId;
+    Promise.all([filesService.list(branchId), notificationsService.list()])
+      .then(([docs, notes]) => {
+        if (!active) return;
+        setFiles(docs.map(mapApiDocumentToFileRecord));
+        setNotifications(notes.map(mapNotificationItem));
+      })
+      .catch(() => {
+        if (!active) return;
+        setFiles([]);
+        setNotifications([]);
+      });
+    return () => {
+      active = false;
+    };
+  }, [activeBranchId, hasBranchAssignment]);
   const [dailyDigestEnabled, setDailyDigestEnabled] = useState(false);
 
   const templates = useMemo(
@@ -183,27 +258,37 @@ export function FilesNotificationsProvider({
       }
     );
 
-    const propertyFiles = Math.max(
-      0,
-      INITIAL_KPI_BASELINE.propertyFiles + (counts.property - INITIAL_BUCKET_COUNTS.property)
-    );
-    const tenantFiles = Math.max(
-      0,
-      INITIAL_KPI_BASELINE.tenantFiles + (counts.tenant - INITIAL_BUCKET_COUNTS.tenant)
-    );
-    const landlordFiles = Math.max(
-      0,
-      INITIAL_KPI_BASELINE.landlordFiles + (counts.landlord - INITIAL_BUCKET_COUNTS.landlord)
-    );
-    const maintenanceFiles = Math.max(
-      0,
-      INITIAL_KPI_BASELINE.maintenanceFiles +
-        (counts.maintenance - INITIAL_BUCKET_COUNTS.maintenance)
-    );
-    const templateCount = Math.max(
-      0,
-      INITIAL_KPI_BASELINE.templates + (counts.template - INITIAL_BUCKET_COUNTS.template)
-    );
+    const propertyFiles = IS_MOCK_MODE
+      ? Math.max(
+          0,
+          INITIAL_KPI_BASELINE.propertyFiles + (counts.property - INITIAL_BUCKET_COUNTS.property)
+        )
+      : counts.property;
+    const tenantFiles = IS_MOCK_MODE
+      ? Math.max(
+          0,
+          INITIAL_KPI_BASELINE.tenantFiles + (counts.tenant - INITIAL_BUCKET_COUNTS.tenant)
+        )
+      : counts.tenant;
+    const landlordFiles = IS_MOCK_MODE
+      ? Math.max(
+          0,
+          INITIAL_KPI_BASELINE.landlordFiles + (counts.landlord - INITIAL_BUCKET_COUNTS.landlord)
+        )
+      : counts.landlord;
+    const maintenanceFiles = IS_MOCK_MODE
+      ? Math.max(
+          0,
+          INITIAL_KPI_BASELINE.maintenanceFiles +
+            (counts.maintenance - INITIAL_BUCKET_COUNTS.maintenance)
+        )
+      : counts.maintenance;
+    const templateCount = IS_MOCK_MODE
+      ? Math.max(
+          0,
+          INITIAL_KPI_BASELINE.templates + (counts.template - INITIAL_BUCKET_COUNTS.template)
+        )
+      : counts.template;
 
     return {
       allFiles: propertyFiles + tenantFiles + landlordFiles + maintenanceFiles,
@@ -217,9 +302,65 @@ export function FilesNotificationsProvider({
 
   const uploadFile = useCallback(
     (payload: UploadFilePayload): FileRepositoryRecord => {
+      if (!IS_MOCK_MODE && payload.file) {
+        const form = new FormData();
+        form.append("file", payload.file);
+        form.append("name", payload.fileName);
+        form.append("category", mapManagedFileTypeToApiCategory(payload.fileType));
+        form.append(
+          "entityType",
+          payload.linkedType === "Tenant" || payload.linkedType === "Landlord"
+            ? payload.linkedType
+            : "Property"
+        );
+        if (payload.propertyId) form.append("propertyId", payload.propertyId);
+        if (payload.branchId) form.append("branchId", payload.branchId);
+        form.append("entityReference", payload.linkedLabel);
+        void fetch(`${API_BASE_URL}/files`, {
+          method: "POST",
+          credentials: "include",
+          body: form,
+        })
+          .then(async (response) => {
+            if (!response.ok) return;
+            const json = (await response.json()) as { data?: { id: string } };
+            const branchId = activeBranchId === "all" ? undefined : activeBranchId;
+            const docs = await filesService.list(branchId);
+            setFiles(docs.map(mapApiDocumentToFileRecord));
+            return json;
+          })
+          .catch(() => {});
+      }
       const nextNum = nextFileSeqRef.current;
       nextFileSeqRef.current += 1;
       const id = `file-${String(nextNum).padStart(3, "0")}`;
+      if (!IS_MOCK_MODE) {
+        return {
+          id,
+          documentRef: `DOC-2026-${String(nextNum).padStart(3, "0")}`,
+          fileName: payload.fileName,
+          extension: payload.extension,
+          fileSize: payload.fileSize,
+          fileType: payload.fileType,
+          linkedType: payload.linkedType,
+          linkedLabel: payload.linkedLabel,
+          linkedHref: payload.linkedHref,
+          propertyId: payload.propertyId,
+          propertyName: payload.propertyName,
+          unitName: payload.unitName,
+          tenantName: payload.tenantName,
+          landlordName: payload.landlordName,
+          maintenanceJobId: payload.maintenanceJobId,
+          branch: payload.branch,
+          uploadedOn: todayUkLabel(),
+          uploadedBy: "Current User",
+          accessRoles:
+            payload.accessRoles.length > 0 ? payload.accessRoles : ["Authorised Users"],
+          notes: payload.notes?.trim() || undefined,
+          previewUrl: payload.previewUrl,
+          kpiBucket: inferKpiBucket(payload.fileType, payload.linkedType),
+        };
+      }
       const record: FileRepositoryRecord = {
         id,
         documentRef: `DOC-2026-${String(nextNum).padStart(3, "0")}`,
@@ -248,7 +389,7 @@ export function FilesNotificationsProvider({
       setFiles((prev) => [record, ...prev]);
       return record;
     },
-    []
+    [activeBranchId]
   );
 
   const updateFileMetadata = useCallback(
@@ -329,10 +470,18 @@ export function FilesNotificationsProvider({
   );
 
   const deleteFile = useCallback((fileId: string) => {
+    if (!IS_MOCK_MODE) {
+      void filesService.remove(fileId).catch(() => {});
+    }
     setFiles((prev) => prev.filter((item) => item.id !== fileId));
   }, []);
 
   const bulkDeleteFiles = useCallback((fileIds: string[]) => {
+    if (!IS_MOCK_MODE) {
+      for (const fileId of fileIds) {
+        void filesService.remove(fileId).catch(() => {});
+      }
+    }
     const idSet = new Set(fileIds);
     setFiles((prev) => prev.filter((item) => !idSet.has(item.id)));
   }, []);
@@ -395,18 +544,28 @@ export function FilesNotificationsProvider({
   );
 
   const markNotificationRead = useCallback((notificationId: string) => {
+    if (!IS_MOCK_MODE) {
+      void notificationsService.markRead(notificationId).catch(() => {});
+    }
     setNotifications((prev) =>
       prev.map((n) => (n.id === notificationId ? { ...n, read: true } : n))
     );
   }, []);
 
   const toggleNotificationRead = useCallback((notificationId: string) => {
-    setNotifications((prev) =>
-      prev.map((n) => (n.id === notificationId ? { ...n, read: !n.read } : n))
-    );
+    setNotifications((prev) => {
+      const current = prev.find((n) => n.id === notificationId);
+      if (!IS_MOCK_MODE && current && !current.read) {
+        void notificationsService.markRead(notificationId).catch(() => {});
+      }
+      return prev.map((n) => (n.id === notificationId ? { ...n, read: !n.read } : n));
+    });
   }, []);
 
   const markAllNotificationsRead = useCallback(() => {
+    if (!IS_MOCK_MODE) {
+      void notificationsService.markAllRead().catch(() => {});
+    }
     setNotifications((prev) => prev.map((n) => ({ ...n, read: true })));
   }, []);
 

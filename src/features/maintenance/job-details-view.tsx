@@ -77,6 +77,7 @@ export function JobDetailsView({ jobId }: { jobId: string }) {
   const canWrite = can("maintenance:write");
   const {
     getJobById,
+    jobsReady,
     startWork,
     markWorkCompleted,
     toggleInvoiceRequired,
@@ -100,6 +101,10 @@ export function JobDetailsView({ jobId }: { jobId: string }) {
     whoPaysOverride && job && whoPaysOverride.jobId === job.id
       ? whoPaysOverride.value
       : (job?.paymentResponsibility ?? "Landlord Deduction");
+
+  if (!jobsReady) {
+    return <p className="text-sm text-[#6B7280]">Loading maintenance job...</p>;
+  }
 
   if (!job) {
     return (
@@ -294,7 +299,7 @@ export function JobDetailsView({ jobId }: { jobId: string }) {
 
   const handleConfirmWorkCompleted = () => {
     if (!canWrite) return;
-    markWorkCompleted(job.id);
+    void markWorkCompleted(job.id);
     setWorkCompleteConfirmOpen(false);
     toast.success(
       job.invoiceRequired && !job.invoiceSubmitted
@@ -305,9 +310,9 @@ export function JobDetailsView({ jobId }: { jobId: string }) {
 
   const handleConfirmFinalComplete = () => {
     if (!canWrite) return;
-    completeJobFinal(job.id);
+    void completeJobFinal(job.id);
     setFinalCompleteConfirmOpen(false);
-    toast.success(`Maintenance job ${job.ticketId} marked Completed (Mock preview)`);
+    toast.success(`Maintenance job ${job.ticketId} marked Completed`);
   };
 
   return (
@@ -440,7 +445,7 @@ export function JobDetailsView({ jobId }: { jobId: string }) {
                       size="sm"
                       variant="outline"
                       onClick={() => {
-                        startWork(job.id);
+                        void startWork(job.id);
                         toast.success("Work started — job moved to In Progress");
                       }}
                       className="h-8 border-[#D97706]/40 bg-white text-xs text-[#D97706] hover:bg-[#FEF3C7]"

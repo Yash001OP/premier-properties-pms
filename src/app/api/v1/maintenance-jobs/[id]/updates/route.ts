@@ -1,9 +1,19 @@
 import { requireAuth } from "@/server/auth/session";
-import { created, parseJsonBody, withApiHandler } from "@/server/http/response";
+import { created, ok, parseJsonBody, withApiHandler } from "@/server/http/response";
 import {
   addMaintenanceUpdate,
   addMaintenanceUpdateSchema,
+  listMaintenanceUpdates,
 } from "@/server/modules/maintenance/maintenance.service";
+
+export const GET = withApiHandler(
+  async (request, context: { params: Promise<{ id: string }> }) => {
+    const ctx = await requireAuth(request);
+    const { id } = await context.params;
+    const updates = await listMaintenanceUpdates(ctx, id);
+    return ok(updates);
+  }
+);
 
 export const POST = withApiHandler(
   async (request, context: { params: Promise<{ id: string }> }, requestId) => {

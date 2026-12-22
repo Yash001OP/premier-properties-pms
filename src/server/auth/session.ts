@@ -2,6 +2,7 @@ import type { NextRequest } from "next/server";
 import { cookies } from "next/headers";
 import { UserStatus } from "@prisma/client";
 import { prisma } from "@/server/db/prisma";
+import { mfaChallengeRequired } from "@/server/auth/mfa";
 import { MfaRequiredError, UnauthorizedError } from "@/server/http/errors";
 import { getClientIp } from "@/server/http/response";
 import { sha256Hex } from "@/server/utils/crypto";
@@ -9,6 +10,12 @@ import type { UserRole as FrontendUserRole } from "@/types/entities";
 
 export const SESSION_COOKIE_NAME = "pp_session";
 export const SESSION_TTL_MS = 1000 * 60 * 60 * 12; // 12 hours
+
+export function sessionCookieSecure(): boolean {
+  if (process.env.COOKIE_SECURE === "true") return true;
+  if (process.env.COOKIE_SECURE === "false") return false;
+  return (process.env.APP_BASE_URL ?? "").startsWith("https://");
+}
 
 export interface AuthContext {
   sessionId: string;
@@ -151,7 +158,14 @@ export async function requireAuth(
     throw new UnauthorizedError("Invalid or expired session");
   }
 
-  if (!options.allowUnverifiedMfa && ctx.twoFactorEnabled && !ctx.mfaVerified) {
+  if (
+    !options.allowUnverifiedMfa &&
+    mfaChallengeRequired({
+      role: ctx.role,
+      twoFactorEnabled: ctx.twoFactorEnabled,
+      mfaVerified: ctx.mfaVerified,
+    })
+  ) {
     throw new MfaRequiredError();
   }
 

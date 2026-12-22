@@ -22,6 +22,7 @@ import { NotFoundError, ValidationError } from "@/server/http/errors";
 import { formatDateOnly } from "@/server/modules/common/mappers";
 import { getStorageProvider } from "@/server/integrations/storage/provider-factory";
 import { GoogleDriveStorageProvider } from "@/server/integrations/storage/google-drive.provider";
+import { resolveOwnerFolderId } from "@/server/modules/documents/folder-tree";
 import type { DocumentFile } from "@/types/entities";
 
 // ============================================================================
@@ -39,22 +40,17 @@ export const ALLOWED_UPLOAD_MIME_TYPES = new Set([
 
 export const MAX_PDF_BYTES = 20 * 1024 * 1024; // 20 MB per clarification #08
 
+const optionalUuid = z.preprocess((value) => {
+  if (value === "" || value === undefined) return null;
+  if (typeof value === "string" && !z.string().uuid().safeParse(value).success) {
+    return null;
+  }
+  return value;
+}, z.string().uuid().nullable().optional());
+
 export const createDocumentMetadataSchema = z.object({
   name: z.string().trim().min(1).max(255),
-  category: z.enum([
-    "Lease Agreement",
-    "Compliance Certificate",
-    "Inspection Report",
-    "Landlord Contract",
-    "Invoice",
-    "Template",
-    "Tenant ID",
-    "Passport",
-    "Right to Rent",
-    "Bank Details",
-    "Signed Agreement",
-    "Repair Photo",
-  ]),
+  category: z.string().trim().min(1).max(80),
   entityType: z
     .enum([
       "Property",
@@ -64,11 +60,14 @@ export const createDocumentMetadataSchema = z.object({
       "System Template",
       "Maintenance Job",
       "Invoice",
+      "Unit",
+      "Contractor",
+      "Unlinked",
     ])
     .default("Property"),
-  ownerId: z.string().uuid().optional().nullable(),
+  ownerId: optionalUuid,
   entityReference: z.string().trim().default(""),
-  propertyId: z.string().uuid().nullable().optional(),
+  propertyId: optionalUuid,
   branchId: z.string().uuid(),
   fileSize: z.string().trim().default("120 KB"),
   sizeBytes: z.coerce.number().int().min(0).max(MAX_PDF_BYTES).default(122880),
@@ -106,17 +105,30 @@ export const changeConfidentialitySchema = z.object({
 function mapCategory(val: string): DocumentCategory {
   const map: Record<string, DocumentCategory> = {
     "Lease Agreement": DocumentCategory.LEASE_AGREEMENT,
+    Contract: DocumentCategory.LEASE_AGREEMENT,
     "Compliance Certificate": DocumentCategory.COMPLIANCE_CERTIFICATE,
+    Certificate: DocumentCategory.COMPLIANCE_CERTIFICATE,
     "Inspection Report": DocumentCategory.INSPECTION_REPORT,
     "Landlord Contract": DocumentCategory.LANDLORD_CONTRACT,
+    Agreement: DocumentCategory.LANDLORD_CONTRACT,
     Invoice: DocumentCategory.INVOICE,
+    Receipt: DocumentCategory.INVOICE,
     Template: DocumentCategory.TEMPLATE,
     "Tenant ID": DocumentCategory.TENANT_ID,
+    Identification: DocumentCategory.TENANT_ID,
+    "Landlord ID": DocumentCategory.TENANT_ID,
+    "ID & Supporting": DocumentCategory.TENANT_ID,
     Passport: DocumentCategory.PASSPORT,
     "Right to Rent": DocumentCategory.RIGHT_TO_RENT,
     "Bank Details": DocumentCategory.BANK_DETAILS,
     "Signed Agreement": DocumentCategory.SIGNED_AGREEMENT,
     "Repair Photo": DocumentCategory.REPAIR_PHOTO,
+    Image: DocumentCategory.REPAIR_PHOTO,
+    "Proof of Ownership": DocumentCategory.LANDLORD_CONTRACT,
+    "Property Ownership": DocumentCategory.LANDLORD_CONTRACT,
+    "PEP Search": DocumentCategory.TENANT_ID,
+    "Sanctions Search": DocumentCategory.TENANT_ID,
+    Other: DocumentCategory.LEASE_AGREEMENT,
   };
   return map[val] ?? DocumentCategory.LEASE_AGREEMENT;
 }
@@ -127,6 +139,12 @@ function unmapCategory(val: DocumentCategory): DocumentFile["category"] {
   if (val === DocumentCategory.LANDLORD_CONTRACT) return "Landlord Contract";
   if (val === DocumentCategory.INVOICE) return "Invoice";
   if (val === DocumentCategory.TEMPLATE) return "Template";
+  if (val === DocumentCategory.TENANT_ID) return "Tenant ID";
+  if (val === DocumentCategory.PASSPORT) return "Passport";
+  if (val === DocumentCategory.RIGHT_TO_RENT) return "Right to Rent";
+  if (val === DocumentCategory.BANK_DETAILS) return "Bank Details";
+  if (val === DocumentCategory.SIGNED_AGREEMENT) return "Signed Agreement";
+  if (val === DocumentCategory.REPAIR_PHOTO) return "Repair Photo";
   return "Lease Agreement";
 }
 
@@ -148,6 +166,39 @@ function unmapOwnerType(val: DocumentOwnerType): DocumentFile["entityType"] {
   return "Property";
 }
 
+const UUID_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+export function documentAccessUrl(documentId: string): string {
+  return `/api/v1/files/${documentId}/download`;
+}
+
+export async function findDocumentForAccess(companyId: string, idOrProviderFileId: string) {
+  const key = decodeURIComponent(idOrProviderFileId);
+  return prisma.document.findFirst({
+    where: UUID_PATTERN.test(key)
+      ? {
+          companyId,
+          deletedAt: null,
+          OR: [{ id: key }, { providerFileId: key }],
+        }
+      : {
+          companyId,
+          deletedAt: null,
+          providerFileId: key,
+        },
+  });
+}
+
+function clientWebViewUrl(
+  d: Prisma.DocumentGetPayload<Record<string, never>>
+): string {
+  if (d.webViewUrl && /^https?:\/\//i.test(d.webViewUrl)) {
+    return d.webViewUrl;
+  }
+  return documentAccessUrl(d.id);
+}
+
 export function mapDocumentDto(
   d: Prisma.DocumentGetPayload<Record<string, never>>
 ): DocumentFile {
@@ -165,6 +216,9 @@ export function mapDocumentDto(
     fileType: (["PDF", "DOCX", "XLSX", "JPG"].includes(d.fileType)
       ? d.fileType
       : "PDF") as DocumentFile["fileType"],
+    webViewUrl: clientWebViewUrl(d),
+    ownerId: d.ownerId,
+    isConfidential: d.isConfidential,
   };
 }
 
@@ -201,24 +255,37 @@ export async function createDriveUploadSession(
   assertPermission(ctx, "files:write");
   assertBranchAccess(ctx, input.branchId);
 
+  let folderId = input.folderId;
+  if (!folderId && input.propertyCode) {
+    const property = await prisma.property.findFirst({
+      where: {
+        companyId: ctx.companyId,
+        code: input.propertyCode,
+        deletedAt: null,
+      },
+      select: { id: true, driveFolderId: true },
+    });
+    folderId = property?.driveFolderId ?? undefined;
+  }
+
   const provider = await getStorageProvider(ctx.companyId);
   if (provider instanceof GoogleDriveStorageProvider) {
     const session = await provider.createResumableUploadSession({
       fileName: input.fileName,
       mimeType: input.mimeType,
-      folderId: input.folderId,
+      folderId,
     });
     return {
       provider: "GOOGLE_DRIVE",
       uploadUrl: session.uploadUrl,
-      folderId: session.folderId ?? null,
+      folderId: session.folderId ?? folderId ?? null,
     };
   }
 
   return {
     provider: provider.providerName,
     uploadUrl: "/api/v1/files",
-    folderId: input.folderId ?? null,
+    folderId: folderId ?? null,
     directUploadMode: true,
   };
 }
@@ -248,6 +315,15 @@ export async function createDocumentMetadata(
   const provider = await getStorageProvider(ctx.companyId);
   const providerFileId =
     input.providerFileId || `doc-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  const providerFolderId =
+    input.providerFolderId ??
+    (await resolveOwnerFolderId({
+      companyId: ctx.companyId,
+      ownerType: input.entityType,
+      ownerId: input.ownerId,
+      propertyId: input.propertyId,
+    })) ??
+    null;
 
   const created = await withTransaction(async (tx) => {
     const doc = await tx.document.create({
@@ -256,14 +332,17 @@ export async function createDocumentMetadata(
         branchId: input.branchId,
         provider: provider.providerName as StorageProvider,
         providerFileId,
-        providerFolderId: input.providerFolderId ?? null,
+        providerFolderId,
         name: input.name,
         mimeType: input.mimeType,
         fileType: input.fileType,
         sizeBytes: input.sizeBytes,
         fileSizeLabel: input.fileSize,
         checksum: input.checksum ?? null,
-        webViewUrl: input.webViewUrl ?? null,
+        webViewUrl:
+          provider.providerName === "LOCAL_DEV"
+            ? null
+            : (input.webViewUrl ?? null),
         ownerType,
         ownerId: input.ownerId ?? input.propertyId ?? null,
         propertyId: input.propertyId ?? null,
@@ -307,6 +386,13 @@ export async function createDocumentMetadata(
       tx
     );
 
+    if (provider.providerName === "LOCAL_DEV") {
+      return tx.document.update({
+        where: { id: doc.id },
+        data: { webViewUrl: documentAccessUrl(doc.id) },
+      });
+    }
+
     return doc;
   });
 
@@ -319,15 +405,17 @@ export async function openDocument(
   requestId: string
 ) {
   assertPermission(ctx, "files:view");
-  const doc = await prisma.document.findFirst({
-    where: { id, companyId: ctx.companyId, deletedAt: null },
-  });
+  const doc = await findDocumentForAccess(ctx.companyId, id);
   if (!doc) throw new NotFoundError("Document");
   assertDocumentAccess(ctx, doc);
 
   const provider = await getStorageProvider(ctx.companyId);
   const accessUrl =
-    doc.webViewUrl ?? (await provider.createAccessLink(doc.providerFileId));
+    provider.providerName === "LOCAL_DEV"
+      ? documentAccessUrl(doc.id)
+      : (doc.webViewUrl && /^https?:\/\//i.test(doc.webViewUrl)
+          ? doc.webViewUrl
+          : await provider.createAccessLink(doc.providerFileId));
 
   await withTransaction(async (tx) => {
     await tx.documentAccessLog.create({

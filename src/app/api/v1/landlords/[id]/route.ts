@@ -1,6 +1,18 @@
 import { requireAuth } from "@/server/auth/session";
 import { ok, parseJsonBody, withApiHandler } from "@/server/http/response";
-import { updateLandlord, updateLandlordSchema } from "@/server/modules/landlords/landlords.service";
+import {
+  getLandlordById,
+  updateLandlord,
+  updateLandlordSchema,
+} from "@/server/modules/landlords/landlords.service";
+
+export const GET = withApiHandler(
+  async (request, context: { params: Promise<{ id: string }> }) => {
+    const ctx = await requireAuth(request);
+    const { id } = await context.params;
+    return ok(await getLandlordById(ctx, id));
+  }
+);
 
 export const PATCH = withApiHandler(
   async (request, context: { params: Promise<{ id: string }> }, requestId) => {

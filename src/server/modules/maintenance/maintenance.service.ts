@@ -8,6 +8,7 @@ import {
   MaintenanceCategory,
   MaintenancePriority,
   MaintenanceStatus,
+  UserStatus,
   NotificationCategory,
   NotificationSeverity,
   OrganisedBy,
@@ -21,8 +22,10 @@ import {
   assertBranchAccess,
   assertPermission,
   buildBranchWhereFilter,
+  resolveScopedBranchIds,
 } from "@/server/authorization/policy";
 import { recordAuditLog } from "@/server/audit/audit.service";
+import { enqueueEmailNotification } from "@/server/jobs/send-email";
 import { BusinessRuleError, NotFoundError } from "@/server/http/errors";
 import {
   formatDateOnly,
@@ -216,15 +219,8 @@ function unmapStatus(val: MaintenanceStatus): FrontendMaintenanceStatus {
   return "Open";
 }
 
-const VALID_STATUS_TRANSITIONS: Record<MaintenanceStatus, MaintenanceStatus[]> = {
-  OPEN: ["ASSIGNED", "IN_PROGRESS", "AWAITING_PARTS", "COMPLETED", "CANCELLED"],
-  ASSIGNED: ["OPEN", "IN_PROGRESS", "AWAITING_PARTS", "COMPLETED", "CANCELLED"],
-  IN_PROGRESS: ["ASSIGNED", "AWAITING_PARTS", "AWAITING_INVOICE", "COMPLETED", "CANCELLED"],
-  AWAITING_PARTS: ["IN_PROGRESS", "AWAITING_INVOICE", "COMPLETED", "CANCELLED"],
-  AWAITING_INVOICE: ["COMPLETED", "CANCELLED"],
-  COMPLETED: ["IN_PROGRESS"], // Allow reopen if defect recurs
-  CANCELLED: ["OPEN"],
-};
+export { VALID_STATUS_TRANSITIONS, isValidMaintenanceTransition } from "./status-transitions";
+import { isValidMaintenanceTransition } from "./status-transitions";
 
 type JobWithRelations = Prisma.MaintenanceJobGetPayload<{
   include: {
@@ -232,6 +228,7 @@ type JobWithRelations = Prisma.MaintenanceJobGetPayload<{
     unit: true;
     branch: true;
     contractor: true;
+    assignedTo: { select: { id: true; fullName: true; email: true } };
   };
 }>;
 
@@ -249,6 +246,8 @@ export function mapMaintenanceJobDto(j: JobWithRelations): MaintenanceJob {
     reportedBy: j.reportedBy,
     contractorId: j.contractorId,
     contractorName: j.contractor?.companyName ?? null,
+    assignedUserId: j.assignedUserId,
+    assignedUserName: j.assignedTo?.fullName ?? null,
     priority: unmapPriority(j.priority),
     status: unmapStatus(j.status),
     reportedDate: formatDateOnly(j.reportedAt ?? j.createdAt),
@@ -280,11 +279,61 @@ export async function listMaintenanceJobs(
         : {}),
       ...(filters.priority ? { priority: mapPriority(filters.priority) } : {}),
     },
-    include: { property: true, unit: true, branch: true, contractor: true },
+    include: {
+      property: true,
+      unit: true,
+      branch: true,
+      contractor: true,
+      assignedTo: { select: { id: true, fullName: true, email: true } },
+    },
     orderBy: { createdAt: "desc" },
   });
 
   return rows.map(mapMaintenanceJobDto);
+}
+
+export async function listAssignableStaff(
+  ctx: AuthContext,
+  branchId?: string
+): Promise<
+  Array<{
+    id: string;
+    name: string;
+    email: string;
+    phone: string;
+    roleLabel: string;
+    branchName: string;
+  }>
+> {
+  assertPermission(ctx, "maintenance:view");
+  const scoped = resolveScopedBranchIds(ctx, branchId);
+  const users = await prisma.user.findMany({
+    where: {
+      companyId: ctx.companyId,
+      deletedAt: null,
+      status: { in: [UserStatus.ACTIVE, UserStatus.ON_LEAVE] },
+      ...(scoped ? { userBranches: { some: { branchId: { in: scoped } } } } : {}),
+    },
+    include: {
+      userRoles: { include: { role: true } },
+      userBranches: { include: { branch: true } },
+    },
+    orderBy: { fullName: "asc" },
+  });
+
+  return users.map((user) => {
+    const primaryRole = user.userRoles[0];
+    const primaryBranch =
+      user.userBranches.find((ub) => ub.isPrimary) ?? user.userBranches[0];
+    return {
+      id: user.id,
+      name: user.fullName,
+      email: user.email,
+      phone: user.phone,
+      roleLabel: primaryRole?.role.name ?? "Staff",
+      branchName: primaryBranch?.branch.name ?? "All Branches",
+    };
+  });
 }
 
 export async function getMaintenanceJobDetail(ctx: AuthContext, id: string) {
@@ -360,7 +409,13 @@ export async function createMaintenanceJob(
         paymentResponsibility: input.paymentResponsibility as PaymentResponsibility,
         estimatedCost: input.estimatedCost,
       },
-      include: { property: true, unit: true, branch: true, contractor: true },
+      include: {
+        property: true,
+        unit: true,
+        branch: true,
+        contractor: true,
+        assignedTo: { select: { id: true, fullName: true, email: true } },
+      },
     });
 
     await tx.property.update({
@@ -403,6 +458,26 @@ export async function createMaintenanceJob(
     return job;
   });
 
+  if (created.assignedUserId) {
+    const assignee = await prisma.user.findUnique({
+      where: { id: created.assignedUserId },
+      select: { email: true },
+    });
+    await enqueueEmailNotification({
+      companyId: ctx.companyId,
+      branchId: created.branchId,
+      userId: created.assignedUserId,
+      toEmail: assignee?.email ?? null,
+      templateCode: "MAINTENANCE_ASSIGNMENT",
+      title: `Maintenance job assigned: ${created.jobNumber}`,
+      message: `${created.title} at ${created.property?.title ?? "property"}`,
+      category: "MAINTENANCE",
+      href: "/maintenance",
+      relatedEntityType: "MaintenanceJob",
+      relatedEntityId: created.id,
+    });
+  }
+
   return mapMaintenanceJobDto(created);
 }
 
@@ -422,10 +497,7 @@ export async function updateMaintenanceJob(
   let nextStatus = existing.status;
   if (input.status) {
     nextStatus = mapStatus(input.status);
-    if (
-      nextStatus !== existing.status &&
-      !VALID_STATUS_TRANSITIONS[existing.status].includes(nextStatus)
-    ) {
+    if (!isValidMaintenanceTransition(existing.status, nextStatus)) {
       throw new BusinessRuleError(
         `Invalid status transition from ${existing.status} to ${nextStatus}`
       );
@@ -458,7 +530,13 @@ export async function updateMaintenanceJob(
           : {}),
         ...(input.organisedBy ? { organisedBy: input.organisedBy as OrganisedBy } : {}),
       },
-      include: { property: true, unit: true, branch: true, contractor: true },
+      include: {
+        property: true,
+        unit: true,
+        branch: true,
+        contractor: true,
+        assignedTo: { select: { id: true, fullName: true, email: true } },
+      },
     });
 
     if (existing.propertyId && (nextStatus === "COMPLETED" || nextStatus === "CANCELLED")) {
@@ -543,6 +621,19 @@ export async function addMaintenanceUpdate(
   return created;
 }
 
+export async function listMaintenanceUpdates(ctx: AuthContext, jobId: string) {
+  assertPermission(ctx, "maintenance:view");
+  const job = await prisma.maintenanceJob.findFirst({
+    where: { id: jobId, companyId: ctx.companyId, deletedAt: null },
+  });
+  if (!job) throw new NotFoundError("Maintenance job");
+  assertBranchAccess(ctx, job.branchId);
+  return prisma.maintenanceUpdate.findMany({
+    where: { maintenanceJobId: jobId },
+    orderBy: { createdAt: "asc" },
+  });
+}
+
 export async function addMaintenanceQuote(
   ctx: AuthContext,
   jobId: string,
@@ -605,7 +696,7 @@ export async function recordMaintenanceApproval(
   if (!job) throw new NotFoundError("Maintenance job");
   assertBranchAccess(ctx, job.branchId);
 
-  return withTransaction(async (tx) => {
+  const approval = await withTransaction(async (tx) => {
     const approval = await tx.maintenanceApproval.create({
       data: {
         maintenanceJobId: jobId,
@@ -660,6 +751,20 @@ export async function recordMaintenanceApproval(
 
     return approval;
   });
+
+  await enqueueEmailNotification({
+    companyId: ctx.companyId,
+    branchId: job.branchId,
+    templateCode: "MAINTENANCE_APPROVAL",
+    title: `Maintenance approval ${input.decision.toLowerCase()}`,
+    message: `${input.approvalType} recorded for job ${job.jobNumber}.`,
+    category: "MAINTENANCE",
+    href: "/maintenance",
+    relatedEntityType: "MaintenanceJob",
+    relatedEntityId: job.id,
+  });
+
+  return approval;
 }
 
 export async function exportMaintenanceJobsXlsx(

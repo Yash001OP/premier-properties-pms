@@ -21,6 +21,7 @@ import {
   buildBranchWhereFilter,
 } from "@/server/authorization/policy";
 import { recordAuditLog } from "@/server/audit/audit.service";
+import { enqueueEmailNotification } from "@/server/jobs/send-email";
 import {
   BusinessRuleError,
   ConflictError,
@@ -678,7 +679,7 @@ export async function recordPayment(
       },
     });
 
-    await tx.backgroundJob.create({
+    const receiptJob = await tx.backgroundJob.create({
       data: {
         companyId: ctx.companyId,
         jobType: "RECEIPT_PDF",
@@ -687,7 +688,6 @@ export async function recordPayment(
         createdByUserId: ctx.userId,
       },
     });
-
     await recordAuditLog(
       {
         companyId: ctx.companyId,
@@ -708,10 +708,19 @@ export async function recordPayment(
       tx
     );
 
-    return { payment, invoices: updatedInvoices, idempotentReplay: false };
+    return { payment, invoices: updatedInvoices, idempotentReplay: false, receiptJobId: receiptJob.id };
   });
 
-  return result;
+  if ("receiptJobId" in result && typeof result.receiptJobId === "string") {
+    const { enqueueBackgroundJob } = await import("@/server/queue/queues");
+    await enqueueBackgroundJob(result.receiptJobId);
+  }
+
+  return {
+    payment: result.payment,
+    invoices: result.invoices,
+    idempotentReplay: result.idempotentReplay,
+  };
 }
 
 export async function recordSingleInvoicePayment(
@@ -805,6 +814,19 @@ export async function sendRentReminder(
       },
       tx
     );
+  });
+
+  await enqueueEmailNotification({
+    companyId: ctx.companyId,
+    branchId: invoice.branchId,
+    toEmail: invoice.tenant?.email ?? null,
+    templateCode: "PRIVATE_RENT_REMINDER",
+    title: `Rent reminder sent for ${invoice.invoiceNumber}`,
+    message: `Reminder dispatched to ${invoice.payerName} for ${invoice.property.title}.`,
+    category: "FINANCE",
+    href: "/finance",
+    relatedEntityType: "Invoice",
+    relatedEntityId: invoice.id,
   });
 
   return { sent: true, invoiceNumber: invoice.invoiceNumber };

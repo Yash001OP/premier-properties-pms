@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import {
   Calendar,
   Coins,
@@ -33,7 +33,8 @@ import { useTenantsStore } from "@/features/tenants/context/tenants-store-contex
 import { formatGbpAmount } from "@/features/tenants/data/tenants-module-data";
 
 export function TenantLeaseView({ tenantId }: { tenantId: string }) {
-  const { getTenantById, sendForESignature, renewLease, recordNotice } = useTenantsStore();
+  const { getTenantById, tenantsReady, sendForESignature, refreshESignatureStatus, renewLease, recordNotice } =
+    useTenantsStore();
   const tenant = getTenantById(tenantId);
 
   const [previewDoc, setPreviewDoc] = useState<PreviewDocumentData | null>(null);
@@ -53,7 +54,17 @@ export function TenantLeaseView({ tenantId }: { tenantId: string }) {
   const [noticeReason, setNoticeReason] = useState("");
   const [noticeError, setNoticeError] = useState<string | null>(null);
 
-  if (!tenant) return null;
+  useEffect(() => {
+    if (!tenant?.id) return;
+    void refreshESignatureStatus(tenant.id);
+  }, [refreshESignatureStatus, tenant?.id]);
+
+  if (!tenantsReady) {
+    return <p className="text-sm text-[#6B7280]">Loading tenant...</p>;
+  }
+  if (!tenant) {
+    return <p className="text-sm text-[#6B7280]">Tenant not found.</p>;
+  }
 
   const openAgreementPreview = () => {
     if (!tenant.placement.agreementDocument) {
@@ -122,12 +133,20 @@ export function TenantLeaseView({ tenantId }: { tenantId: string }) {
 
   const handleConfirmESignature = async () => {
     try {
-      await sendForESignature(tenant.id);
+      const result = await sendForESignature(tenant.id);
       setESigConfirmOpen(false);
+      if (result.signingUrl) {
+        window.open(result.signingUrl, "_blank", "noopener,noreferrer");
+        toast.success(
+          `Adobe Sign agreement sent to ${tenant.profile.email}. The signing page is open.`
+        );
+        return;
+      }
       toast.success(
         `Lease agreement sent to ${tenant.profile.email} for e-signature`
       );
     } catch (error) {
+      setESigConfirmOpen(false);
       toast.error(
         error instanceof Error ? error.message : "Failed to send for e-signature"
       );
@@ -159,13 +178,16 @@ export function TenantLeaseView({ tenantId }: { tenantId: string }) {
       setRenewError("Enter a valid monthly rent amount.");
       return;
     }
-    renewLease(tenant.id, {
+    void renewLease(tenant.id, {
       newMoveInDate: renewForm.newMoveInDate,
       newLeaseEndDate: renewForm.newLeaseEndDate,
       newMonthlyRent: rent,
+    }).then(() => {
+      setRenewOpen(false);
+      toast.success(`Lease renewed for ${tenant.profile.fullName}`);
+    }).catch((error) => {
+      toast.error(error instanceof Error ? error.message : "Could not renew lease");
     });
-    setRenewOpen(false);
-    toast.success(`Lease renewed for ${tenant.profile.fullName} (Mock preview)`);
   };
 
   const handleRequestNoticeConfirm = (e: React.FormEvent) => {
@@ -187,16 +209,19 @@ export function TenantLeaseView({ tenantId }: { tenantId: string }) {
   };
 
   const handleConfirmNotice = () => {
-    recordNotice(tenant.id, {
+    void recordNotice(tenant.id, {
       noticeDate,
       moveOutDate,
       reason: noticeReason,
+    }).then(() => {
+      setNoticeConfirmOpen(false);
+      setNoticeDate("");
+      setMoveOutDate("");
+      setNoticeReason("");
+      toast.success(`Notice recorded for ${tenant.profile.fullName}`);
+    }).catch((error) => {
+      toast.error(error instanceof Error ? error.message : "Could not record notice");
     });
-    setNoticeConfirmOpen(false);
-    setNoticeDate("");
-    setMoveOutDate("");
-    setNoticeReason("");
-    toast.success(`Notice recorded for ${tenant.profile.fullName} (Mock preview)`);
   };
 
   return (
@@ -425,7 +450,7 @@ export function TenantLeaseView({ tenantId }: { tenantId: string }) {
         open={eSigConfirmOpen}
         onOpenChange={setESigConfirmOpen}
         title="Send Lease for E-Signature"
-        description={`Send ${tenant.placement.agreementDocument} to ${tenant.profile.fullName} (${tenant.profile.email}) via e-signature? This will update the E-Signature status to Sent / Pending.`}
+        description={`Send the lease for ${tenant.profile.fullName} (${tenant.profile.email}) to Adobe Acrobat Sign? Status updates only after Adobe accepts the agreement.`}
         confirmLabel="Send Agreement"
         onConfirm={handleConfirmESignature}
       />

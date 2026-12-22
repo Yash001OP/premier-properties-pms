@@ -5,6 +5,8 @@ import {
   PropertyOccupancyStatus,
   PropertyPortfolioStatus,
   PropertyType as PrismaPropertyType,
+  UnitRoomType,
+  UnitStatus,
 } from "@prisma/client";
 import { prisma, withTransaction } from "@/server/db/prisma";
 import type { AuthContext } from "@/server/auth/session";
@@ -22,6 +24,7 @@ import type {
   PropertyPortfolioTabStatus,
   PropertyType as FrontendPropertyType,
 } from "@/types/entities";
+import { enqueueEntityFolderTree } from "@/server/modules/documents/folder-tree";
 
 // ============================================================================
 // DTOs
@@ -67,6 +70,31 @@ export const createPropertySchema = z.object({
   councilNightlyRate: z.coerce.number().min(0).optional().nullable(),
   heroImage: z.string().trim().default(""),
   documentTypes: z.array(z.string()).default([]),
+  units: z
+    .array(
+      z.object({
+        unitNumber: z.string().trim().min(1).max(80),
+        floor: z.string().trim().default("Ground"),
+        type: z
+          .enum([
+            "Studio",
+            "1 Bedroom",
+            "2 Bedroom",
+            "3 Bedroom",
+            "1 Bed Flat",
+            "2 Bed Flat",
+            "3 Bed Flat",
+            "En-suite Room",
+            "Whole House",
+          ])
+          .default("1 Bed Flat"),
+        bedrooms: z.coerce.number().int().min(0).max(20).default(1),
+        bathrooms: z.coerce.number().int().min(0).max(20).default(1),
+        monthlyRent: z.coerce.number().min(0).default(0),
+        depositAmount: z.coerce.number().min(0).default(0),
+      })
+    )
+    .optional(),
 });
 
 export const updatePropertySchema = createPropertySchema.partial().extend({
@@ -355,6 +383,74 @@ export async function createProperty(
       });
     }
 
+    const unitsToCreate =
+      input.units && input.units.length > 0
+        ? input.units
+        : [
+            {
+              unitNumber: input.type === "HMO" ? "Room 1" : "Whole Property",
+              floor: "Ground",
+              type:
+                input.type === "Studio"
+                  ? ("Studio" as const)
+                  : input.type === "House"
+                    ? ("Whole House" as const)
+                    : ("1 Bed Flat" as const),
+              bedrooms: input.bedrooms,
+              bathrooms: input.bathrooms,
+              monthlyRent: input.monthlyRentTarget,
+              depositAmount: 0,
+            },
+          ];
+
+    for (let i = 0; i < unitsToCreate.length; i += 1) {
+      const unitInput = unitsToCreate[i];
+      const unit = await tx.unit.create({
+        data: {
+          companyId: ctx.companyId,
+          propertyId: property.id,
+          branchId: property.branchId,
+          code: `U-${property.code}-${String(i + 1).padStart(2, "0")}`,
+          unitNumber: unitInput.unitNumber,
+          floor: unitInput.floor,
+          type:
+            unitInput.type === "Studio"
+              ? UnitRoomType.STUDIO
+              : unitInput.type === "Whole House"
+                ? UnitRoomType.WHOLE_HOUSE
+                : unitInput.type === "1 Bedroom"
+                  ? UnitRoomType.ONE_BEDROOM
+                  : unitInput.type === "2 Bedroom"
+                    ? UnitRoomType.TWO_BEDROOM
+                    : unitInput.type === "3 Bedroom"
+                      ? UnitRoomType.THREE_BEDROOM
+                      : unitInput.type === "2 Bed Flat"
+                        ? UnitRoomType.TWO_BED_FLAT
+                        : unitInput.type === "3 Bed Flat"
+                          ? UnitRoomType.THREE_BED_FLAT
+                          : unitInput.type === "En-suite Room"
+                            ? UnitRoomType.EN_SUITE_ROOM
+                            : UnitRoomType.ONE_BED_FLAT,
+          bedrooms: unitInput.bedrooms,
+          bathrooms: unitInput.bathrooms,
+          monthlyRent: unitInput.monthlyRent,
+          targetRent: unitInput.monthlyRent,
+          depositAmount: unitInput.depositAmount,
+          voidSince: new Date(),
+          status: UnitStatus.AVAILABLE,
+        },
+      });
+      await tx.occupancyHistory.create({
+        data: {
+          unitId: unit.id,
+          propertyId: property.id,
+          status: "Available",
+          startDate: new Date(),
+          notes: "Created with property",
+        },
+      });
+    }
+
     await recordAuditLog(
       {
         companyId: ctx.companyId,
@@ -372,6 +468,15 @@ export async function createProperty(
     );
 
     return property;
+  });
+
+  await enqueueEntityFolderTree({
+    companyId: ctx.companyId,
+    ownerType: "PROPERTY",
+    ownerId: created.id,
+    code: created.code,
+    name: created.title,
+    createdByUserId: ctx.userId,
   });
 
   return mapPropertyDto(created);
@@ -472,20 +577,52 @@ export async function archiveProperty(
   if (!existing) throw new NotFoundError("Property");
   assertBranchAccess(ctx, existing.branchId);
 
-  const activeLeases = await prisma.lease.count({
-    where: {
-      propertyId: id,
-      deletedAt: null,
-      status: { in: ["ACTIVE", "EXPIRING_SOON", "PENDING_RENEWAL"] },
-    },
-  });
-  if (activeLeases > 0) {
+  const [activeLeases, linkedTenants, linkedDocuments, linkedKeys, openJobs, openInvoices] =
+    await Promise.all([
+      prisma.lease.count({
+        where: {
+          propertyId: id,
+          deletedAt: null,
+          status: { in: ["ACTIVE", "EXPIRING_SOON", "PENDING_RENEWAL"] },
+        },
+      }),
+      prisma.tenant.count({
+        where: { propertyId: id, deletedAt: null, status: { not: "FORMER" } },
+      }),
+      prisma.document.count({ where: { propertyId: id, deletedAt: null } }),
+      prisma.keyRecord.count({ where: { propertyId: id } }),
+      prisma.maintenanceJob.count({
+        where: {
+          propertyId: id,
+          deletedAt: null,
+          status: { notIn: ["COMPLETED", "CANCELLED"] },
+        },
+      }),
+      prisma.invoice.count({
+        where: {
+          propertyId: id,
+          status: { notIn: ["PAID", "VOID"] },
+        },
+      }),
+    ]);
+  if (
+    activeLeases > 0 ||
+    linkedTenants > 0 ||
+    linkedDocuments > 0 ||
+    linkedKeys > 0 ||
+    openJobs > 0 ||
+    openInvoices > 0
+  ) {
     throw new BusinessRuleError(
-      `Property cannot be archived or deleted while ${activeLeases} active lease(s) exist`
+      "Property cannot be archived or deleted while linked leases, tenants, documents, keys, jobs, or invoices exist"
     );
   }
 
   const archived = await withTransaction(async (tx) => {
+    await tx.unit.updateMany({
+      where: { propertyId: id, deletedAt: null },
+      data: { deletedAt: new Date() },
+    });
     const prop = await tx.property.update({
       where: { id },
       data: {

@@ -176,6 +176,17 @@ export async function listUnits(
   return rows.map(mapUnitDto);
 }
 
+export async function getUnitById(ctx: AuthContext, id: string): Promise<Unit> {
+  assertPermission(ctx, "units:view");
+  const unit = await prisma.unit.findFirst({
+    where: { id, companyId: ctx.companyId, deletedAt: null },
+    include: UNIT_INCLUDE,
+  });
+  if (!unit) throw new NotFoundError("Unit");
+  assertBranchAccess(ctx, unit.branchId);
+  return mapUnitDto(unit);
+}
+
 export async function createUnit(
   ctx: AuthContext,
   input: z.infer<typeof createUnitSchema>,

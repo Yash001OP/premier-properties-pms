@@ -67,7 +67,7 @@ export function ContractorsView() {
     setContractors((prev) => [created, ...prev]);
     setAddOpen(false);
     setFormState((f) => ({ ...f, companyName: "", contactName: "", email: "", phone: "" }));
-    toast.success(`${created.companyName} added to approved panel (Mock preview)`);
+    toast.success(`${created.companyName} added to approved panel`);
   };
 
   const columns = useMemo<DataTableColumn<Contractor>[]>(

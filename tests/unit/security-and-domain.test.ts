@@ -28,6 +28,9 @@ import {
   updateComplianceSchema,
 } from "@/server/modules/compliance/compliance.service";
 import { ComplianceStatus } from "@prisma/client";
+import { isLondonHour } from "@/server/jobs/drive-reconcile";
+import { isUuid, mapApiPropertyToRentable } from "@/features/properties/lib/map-api-property";
+import { buildMinimalLeasePdf } from "@/server/integrations/adobe-sign/adobe-oauth";
 import type { AuthContext } from "@/server/auth/session";
 
 function makeCtx(overrides: Partial<AuthContext> = {}): AuthContext {
@@ -238,5 +241,54 @@ describe("Zod DTO Validation", () => {
     expect(isLondonComplianceReminderHour(new Date("2026-01-15T09:15:00.000Z"))).toBe(
       false
     );
+  });
+
+  it("maps API properties into the canonical rentable shape", () => {
+    const mapped = mapApiPropertyToRentable({
+      id: "20000000-0000-4000-8000-000000000001",
+      code: "PP-0001",
+      propertyIdNumber: "1001",
+      title: "12 High Street",
+      addressLine1: "12 High Street",
+      city: "London",
+      postcode: "E1 1AA",
+      uprn: "",
+      type: "Flat",
+      bedrooms: 2,
+      bathrooms: 1,
+      branchId: "10000000-0000-4000-8000-000000000001",
+      branchName: "Stratford",
+      area: "East",
+      note: "",
+      portfolioStatus: "Active",
+      occupancyStatus: "Booked",
+      unitCount: 1,
+      openMaintenanceCount: 0,
+      activeTenantName: null,
+      landlordId: "30000000-0000-4000-8000-000000000001",
+      landlordName: "A Landlord",
+      hasRepair: false,
+      hasComplaint: false,
+      documentTypes: [],
+      monthlyRentTarget: 1500,
+      heroImage: "",
+      images: [],
+      createdAt: "2026-01-01",
+      updatedAt: "2026-01-02",
+    });
+    expect(mapped.address.addressLine1).toBe("12 High Street");
+    expect(mapped.occupancyStatus).toBe("Occupied");
+    expect(isUuid(mapped.id)).toBe(true);
+  });
+
+  it("treats 02:00 Europe/London as the Drive reconciliation hour", () => {
+    expect(isLondonHour(new Date("2026-01-15T02:10:00.000Z"), 2)).toBe(true);
+    expect(isLondonHour(new Date("2026-06-15T01:10:00.000Z"), 2)).toBe(true);
+    expect(isLondonHour(new Date("2026-01-15T09:10:00.000Z"), 2)).toBe(false);
+  });
+
+  it("builds a sandbox Adobe PDF payload", () => {
+    const pdf = buildMinimalLeasePdf("Lease pack");
+    expect(pdf.subarray(0, 5).toString()).toBe("%PDF-");
   });
 });

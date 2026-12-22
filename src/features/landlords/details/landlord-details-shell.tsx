@@ -43,6 +43,7 @@ export function LandlordDetailsShell({ landlordId }: { landlordId: string }) {
   const canManageFiles = can("files:write");
   const {
     getLandlordById,
+    landlordsReady,
     updateLandlord,
     upsertVerificationDocument,
     removeLandlordDocument,
@@ -73,7 +74,12 @@ export function LandlordDetailsShell({ landlordId }: { landlordId: string }) {
     accountHolder: landlord?.bankDetails.accountHolder ?? "",
   });
 
-  if (!landlord) return null;
+  if (!landlordsReady) {
+    return <p className="text-sm text-[#6B7280]">Loading landlord...</p>;
+  }
+  if (!landlord) {
+    return <p className="text-sm text-[#6B7280]">Landlord not found.</p>;
+  }
 
   const baseHref = `/landlords/${landlord.id}`;
   const tabs = [
